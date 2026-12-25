@@ -27,8 +27,8 @@ func ReadRequest(r *bufio.Reader) (*Request, error) {
 		return nil, fmt.Errorf("%w: CONNECT or non-origin request target", ErrUnsupported)
 	}
 
-	path, query, _ := strings.Cut(target, "?")
-	if !strings.HasPrefix(path, "/") || !validTargetPart(path, false) || !validTargetPart(query, true) {
+	path, query, valid := splitOriginTarget(target)
+	if !valid {
 		return nil, fmt.Errorf("%w: invalid origin-form target", ErrMalformed)
 	}
 
@@ -59,6 +59,11 @@ func ReadRequest(r *bufio.Reader) (*Request, error) {
 		Framing: framing,
 		Body:    body,
 	}, nil
+}
+
+func splitOriginTarget(target string) (path, query string, valid bool) {
+	path, query, _ = strings.Cut(target, "?")
+	return path, query, strings.HasPrefix(path, "/") && validTargetPart(path, false) && validTargetPart(query, true)
 }
 
 func validTargetPart(s string, query bool) bool {

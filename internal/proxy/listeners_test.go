@@ -99,8 +99,9 @@ func TestReceiverHandlesClientsConcurrently(t *testing.T) {
 }
 
 func TestReceiverPlaceholderResponses(t *testing.T) {
+	routes := testRouter()
 	httpAddr, tcpAddr, _ := startTestReceiver(t, func(conn net.Conn) {
-		handleHTTP(conn, testTimeout)
+		handleHTTP(conn, testTimeout, routes)
 	}, handleTCP)
 
 	conn := dialTestReceiver(t, httpAddr)

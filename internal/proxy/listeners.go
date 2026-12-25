@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"cn-reverse-proxy/internal/config"
+	"cn-reverse-proxy/internal/router"
 )
 
 type connectionHandler func(net.Conn)
@@ -22,12 +23,13 @@ func Run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
-	log.Printf("HTTP listening on %s (501 placeholder)", httpListener.Addr())
+	log.Printf("HTTP listening on %s (route lookup, forwarding pending)", httpListener.Addr())
 	log.Printf("TCP/SSH listening on %s (close-only placeholder)", tcpListener.Addr())
 
 	timeout := time.Duration(cfg.Timeouts.HeaderReadSeconds) * time.Second
+	routes := router.New(cfg)
 	return serveListeners(ctx, httpListener, tcpListener, func(conn net.Conn) {
-		handleHTTP(conn, timeout)
+		handleHTTP(conn, timeout, routes)
 	}, handleTCP)
 }
 

@@ -32,7 +32,11 @@ func frameBody(r *bufio.Reader, headers Headers, fallback BodyKind, bodyless boo
 	}
 
 	if bodyless {
-		framing = BodyFraming{Kind: BodyNone}
+		empty := BodyFraming{Kind: BodyNone}
+		if framing.Kind == BodyContentLength {
+			empty.DeclaredLength = &framing.ContentLength
+		}
+		return empty, io.LimitReader(r, 0), nil
 	}
 	switch framing.Kind {
 	case BodyContentLength:

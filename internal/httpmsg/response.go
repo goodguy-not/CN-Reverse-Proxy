@@ -35,7 +35,7 @@ func ReadResponse(r *bufio.Reader, requestMethod string) (*Response, error) {
 		return nil, fmt.Errorf("%w: CONNECT tunnel", ErrUnsupported)
 	}
 
-	bodyless := requestMethod == "HEAD" || status < 200 || status == 204 || status == 304
+	bodyless := responseHasNoBody(requestMethod, status)
 	framing, body, err := frameBody(r, headers, BodyCloseDelimited, bodyless)
 	if err != nil {
 		return nil, err
@@ -48,4 +48,8 @@ func ReadResponse(r *bufio.Reader, requestMethod string) (*Response, error) {
 		Framing:      framing,
 		Body:         body,
 	}, nil
+}
+
+func responseHasNoBody(method string, status int) bool {
+	return method == "HEAD" || status < 200 || status == 204 || status == 304
 }

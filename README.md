@@ -3,8 +3,8 @@
 Computer Networks Course Project - Phase 1
 
 A socket-based reverse proxy written in Go for a Docker Compose lab. Phase 1
-will add HTTP routing, load balancing, rate limiting, TCP/SSH forwarding, and
-logging.
+includes HTTP parsing, routing, and encoding. Forwarding, load balancing,
+rate limiting, TCP/SSH tunneling, and request logging are planned.
 
 ## Status
 
@@ -30,14 +30,19 @@ logging.
 
 - The raw HTTP/1.1 parser handles request and response heads and streams
   bodies from the same buffered reader.
-- The HTTP handler parses one request and consumes its framed body before
-  returning the temporary `501 Not Implemented` response. It returns specific
-  HTTP errors for invalid or unsupported input.
+- The HTTP handler parses one request, consumes its framed body, and returns
+  specific HTTP errors for invalid or unsupported input.
+
+### Milestone 4
+
+- The receiver uses the configured routes and returns `501 Not Implemented`
+  for a match or `404 Not Found` when no route applies.
+- Request and response encoders rewrite headers and stream framed bodies to a
+  caller-provided writer.
 
 ### Planned for later milestones
 
-- HTTP encoding, header rewriting, host-based routing, upstream forwarding,
-  and response relay
+- Upstream connections, request forwarding, and response relay
 - Round-robin load balancing, fixed-window rate limiting, and request logging
 - TCP forwarding and SSH tunneling
 
@@ -74,7 +79,8 @@ flowchart LR
 cmd/proxy/          Proxy entry point, configuration startup, and signal handling
 cmd/demo-http/      Shared frontend and backend entry point
 internal/config/    Configuration schema, validation, and unit tests
-internal/httpmsg/   Raw HTTP/1.1 parser, streaming body readers, and unit tests
+internal/httpmsg/   HTTP/1.1 parser, encoders, streaming framing, and unit tests
+internal/router/    Host, method, and path matching for configured groups
 internal/proxy/     TCP receiver, temporary handlers, and unit tests
 config/proxy.json   Lab configuration
 docker/             Proxy, demo HTTP, client, and SSH server Dockerfiles
@@ -111,10 +117,10 @@ Configuration validation checks address syntax without resolving DNS. To
 prepare the final rate-limit demonstration, set `rate_limit.max_requests` to
 `3` and keep `rate_limit.window_seconds` at `60`.
 
-### Lab routes for the next milestone
+### Lab routes
 
-These settings are validated at startup and will take effect once the router and
-forwarder are implemented.
+The router loads these rules from JSON. A match returns the configured upstream
+group and its destinations. Selecting a destination is part of forwarding.
 
 | Host | Path prefix | Methods | Upstream group | Destinations |
 | --- | --- | --- | --- | --- |
@@ -124,15 +130,16 @@ forwarder are implemented.
 | `alpha.test` | `/echo` | POST | `backend` | `backend:3000` |
 | `alpha.test` | `/balanced` | Any | `balanced` | `frontend1:3000`, `frontend2:3000` |
 
-The next milestone should match the request hostname case-insensitively after
-removing its optional port and trailing DNS dot. Match the path without its
-query string. A prefix matches the exact path or a path underneath it on a
-segment boundary. For example, `/echo` matches `/echo` and `/echo/items`, while
-`/echoes` falls through to another matching rule. The root prefix `/` covers
-all paths. A prefix ending with `/` already ends at a segment boundary.
+The router compares hostnames case-insensitively after removing an optional
+port and trailing DNS dot. It matches the escaped path without the query and
+preserves the original request target for encoding. A prefix matches the exact
+path or a path underneath it on a segment boundary. For example, `/echo`
+matches `/echo` and `/echo/items`, while `/echoes` falls through to another
+eligible rule. The root prefix `/` covers all origin-form paths. A prefix
+ending with `/` already ends at a segment boundary.
 
-Among the rules that match the host, path, and method, use the longest path
-prefix. An omitted or empty methods list allows all methods. Method names are
+The longest prefix among eligible host, path, and method matches wins. An
+omitted or empty methods list allows all methods, and method names are
 case-sensitive. Startup validation rejects rules with the same normalized host
 and path prefix when their permitted methods overlap.
 
@@ -194,8 +201,8 @@ The receiver closes each HTTP connection after one response. It uses
 deadline of the same duration. It returns `400` for malformed messages,
 `408` for read timeouts, `414` for excessive start lines, `431` for excessive
 headers or trailers, `417` for `Expect` fields including `100-continue`,
-`501` for unsupported features or the temporary success path, and `505` for
-unsupported HTTP versions. The response parser is exercised by unit tests
+`501` for unsupported features or a matching route, `404` when no route matches,
+and `505` for unsupported HTTP versions. The response parser is exercised by unit tests
 while upstream forwarding is pending.
 
 ### Raw request examples
@@ -226,6 +233,101 @@ hello
 This request exposes `BodyContentLength` with length 5 and streams exactly the
 five bytes of `hello`.
 
+## HTTP/1.1 encoding
+
+`httpmsg.WriteRequest` writes to an `io.Writer` using the selected upstream
+address and the original client connection's `RemoteAddr()`. It preserves
+the method, HTTP version, and escaped request target, including the query.
+It uses the selected upstream for `Host`, the peer's IP without its port for
+`X-Forwarded-For`, the original Host for `X-Forwarded-Host`, and `http` for
+`X-Forwarded-Proto`. An IPv6 zone identifies a local interface and is omitted
+from the outgoing Host.
+
+Both encoders parse the options in every `Connection` field, reject invalid
+option tokens, and remove nominated fields and the incoming `Connection`.
+Known connection-specific fields such as `Keep-Alive`, `Proxy-Connection`,
+`TE`, `Trailer`, `Upgrade`, `Proxy-Authorization`, and
+`Proxy-Authenticate` are also removed. End-to-end fields keep their values
+and order, including separate `Set-Cookie` fields. The encoders append
+`Via: 1.1 cn-reverse-proxy` and generate `Connection: close` for requests and
+final responses. [RFC 9110 §7.6.1 and §7.6.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)
+
+The request encoder discards incoming `Forwarded` and all `X-Forwarded-*`
+fields. It also removes peer-address aliases such as `X-Real-IP`,
+`X-Original-Forwarded-For`, `Client-IP`, `True-Client-IP`, and
+`CF-Connecting-IP`. Only the TCP peer supplies the forwarded client IP.
+
+For example, the encoder receives this request from TCP peer `192.0.2.42`.
+
+```http
+GET /files/a%2Fb?sort=asc HTTP/1.1
+Host: alpha.test:8080
+Connection: keep-alive, X-Lab-Hop
+X-Lab-Hop: temporary
+X-Forwarded-For: 192.0.2.9
+X-Request-ID: lab-42
+
+```
+
+With `frontend1:3000` supplied as the selected address, the encoder writes the following request.
+
+```http
+GET /files/a%2Fb?sort=asc HTTP/1.1
+X-Request-ID: lab-42
+Host: frontend1:3000
+X-Forwarded-For: 192.0.2.42
+X-Forwarded-Host: alpha.test:8080
+X-Forwarded-Proto: http
+Via: 1.1 cn-reverse-proxy
+Connection: close
+
+```
+
+`httpmsg.WriteResponse` also takes the original request method. It preserves
+the response status and reason phrase. HEAD and 304 responses can retain a
+validated representation length as metadata, while informational and 204
+responses omit length and transfer-coding fields. The encoder rejects 101
+protocol switches and successful CONNECT tunnels.
+
+### Streaming body framing
+
+The encoders regenerate the outgoing framing fields from parsed metadata.
+A fixed-length message writes one `Content-Length` and copies exactly that
+many bytes. For a chunked message, the encoder writes new chunks from the
+decoded stream using a bounded buffer. It writes the terminal zero chunk
+only after successful EOF. Incoming extensions and trailers are discarded.
+Close-delimited responses stream to EOF with no length or transfer-coding
+field. The caller owns the connection and closes it after a final response
+or an encoding error. Bodyless responses never read the body reader.
+[RFC 9112 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
+
+The encoders are ready for a future forwarder. The receiver currently uses the
+router to decide between the temporary `501` and `404` responses.
+
+## Verify Milestone 4
+
+Run the unit tests from the repository root in PowerShell. The encoder tests
+parse messages back from in-memory writers. Receiver tests use ephemeral
+loopback ports.
+
+```powershell
+go test ./...
+```
+
+With the lab services running, rebuild only the proxy and verify routing.
+
+```powershell
+docker compose config
+docker compose up -d --build --no-deps proxy
+curl.exe -i -H "Host: ALPHA.TEST:18080" "http://127.0.0.1:18080/health?check=true"
+docker compose exec client2 curl -i http://beta.test:8080/
+curl.exe -i -H "Host: unknown.test" http://127.0.0.1:18080/
+```
+
+Expect `501` for the two configured hosts and `404` for the unknown host.
+The unit tests verify the matched groups, including both destinations for
+`/balanced`.
+
 ## Verify Milestone 3
 
 Run the parser and receiver tests from the repository root in PowerShell.
@@ -241,8 +343,8 @@ statuses.
 ```powershell
 docker compose config
 docker compose up -d --build --no-deps proxy
-curl.exe -i http://127.0.0.1:18080/files/a%2Fb?sort=asc
-curl.exe -i --data-binary "hello" http://127.0.0.1:18080/echo
+curl.exe -i -H "Host: alpha.test" "http://127.0.0.1:18080/files/a%2Fb?sort=asc"
+curl.exe -i -H "Host: alpha.test" --data-binary "hello" http://127.0.0.1:18080/echo
 curl.exe -i -H "Host:" http://127.0.0.1:18080/
 curl.exe -i -H "Expect: 100-continue" --data-binary "hello" http://127.0.0.1:18080/echo
 ```

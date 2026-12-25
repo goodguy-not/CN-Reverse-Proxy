@@ -8,9 +8,10 @@ import (
 	"time"
 
 	"cn-reverse-proxy/internal/httpmsg"
+	"cn-reverse-proxy/internal/router"
 )
 
-func handleHTTP(conn net.Conn, timeout time.Duration) {
+func handleHTTP(conn net.Conn, timeout time.Duration, routes *router.Router) {
 	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return
 	}
@@ -25,6 +26,11 @@ func handleHTTP(conn net.Conn, timeout time.Duration) {
 				return
 			}
 			_, err = io.Copy(io.Discard, request.Body)
+			if err == nil {
+				if _, routeErr := routes.Match(request); errors.Is(routeErr, router.ErrNoRoute) {
+					status = "404 Not Found"
+				}
+			}
 		}
 	}
 

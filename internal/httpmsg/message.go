@@ -1,4 +1,4 @@
-// Package httpmsg parses HTTP/1.1 messages from a buffered byte stream.
+// Package httpmsg parses and encodes HTTP/1.1 messages over byte streams.
 package httpmsg
 
 import (
@@ -37,8 +37,9 @@ const (
 )
 
 type BodyFraming struct {
-	Kind          BodyKind
-	ContentLength int64 // The wire length when Kind is BodyContentLength.
+	Kind           BodyKind
+	ContentLength  int64  // The wire length when Kind is BodyContentLength.
+	DeclaredLength *int64 // An optional length announced by a bodyless response.
 }
 
 // Request contains the parsed head and a body reader backed by the input stream.
