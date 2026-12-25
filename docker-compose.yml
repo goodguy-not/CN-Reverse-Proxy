@@ -1,0 +1,71 @@
+services:
+  proxy:
+    build:
+      context: .
+      dockerfile: docker/proxy.Dockerfile
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:12222:2222"
+    volumes:
+      - ./config/proxy.json:/etc/reverse-proxy.json:ro
+    networks:
+      lab:
+        aliases:
+          - alpha.test
+          - beta.test
+
+  client1:
+    build:
+      context: ./docker
+      dockerfile: client.Dockerfile
+    networks:
+      - lab
+
+  client2:
+    build:
+      context: ./docker
+      dockerfile: client.Dockerfile
+    networks:
+      - lab
+
+  frontend1:
+    build:
+      context: .
+      dockerfile: docker/demo-http.Dockerfile
+    environment:
+      DEMO_MODE: frontend
+      FRONTEND_NAME: Frontend 1
+      BACKEND_HEALTH_URL: http://backend:3000/health
+    networks:
+      - lab
+
+  frontend2:
+    build:
+      context: .
+      dockerfile: docker/demo-http.Dockerfile
+    environment:
+      DEMO_MODE: frontend
+      FRONTEND_NAME: Frontend 2
+      BACKEND_HEALTH_URL: http://backend:3000/health
+    networks:
+      - lab
+
+  backend:
+    build:
+      context: .
+      dockerfile: docker/demo-http.Dockerfile
+    environment:
+      DEMO_MODE: backend
+    networks:
+      - lab
+
+  ssh-server:
+    build:
+      context: ./docker
+      dockerfile: ssh-server.Dockerfile
+    networks:
+      - lab
+
+networks:
+  lab:
+    driver: bridge

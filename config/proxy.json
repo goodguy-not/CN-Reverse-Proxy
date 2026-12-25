@@ -1,0 +1,4 @@
+{
+  "http_listen_addr": ":8080",
+  "tcp_listen_addr": ":2222"
+}
