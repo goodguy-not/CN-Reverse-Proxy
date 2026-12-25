@@ -44,7 +44,7 @@ func TestReceiverQuotaRejectsBeforeDialOrRotationAndResets(t *testing.T) {
 	handler := mustHTTPHandler(t, cfg, func() time.Time {
 		return base.Add(time.Duration(offset.Load()))
 	})
-	addr, tcpAddr, _ := startTestReceiver(t, handler.handle, newTCPForwarder(cfg).handle)
+	addr, tcpAddr, _ := startTestReceiver(t, handler.handle, newTCPForwarder(cfg, discardTestLog()).handle)
 
 	tcpBefore := dialTestReceiver(t, tcpAddr)
 	requireTCPEcho(t, tcpBefore, []byte("TCP before HTTP quota"))

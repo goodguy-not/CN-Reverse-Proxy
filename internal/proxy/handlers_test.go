@@ -10,6 +10,7 @@ import (
 
 	"cn-reverse-proxy/internal/config"
 	"cn-reverse-proxy/internal/httpmsg"
+	"cn-reverse-proxy/internal/logger"
 )
 
 func TestReceiverHTTPStatus(t *testing.T) {
@@ -109,11 +110,15 @@ func testHTTPConfig(destinations ...string) config.Config {
 
 func mustHTTPHandler(t *testing.T, cfg config.Config, now func() time.Time) *httpHandler {
 	t.Helper()
-	handler, err := newHTTPHandler(cfg, now)
+	handler, err := newHTTPHandler(cfg, now, discardTestLog())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return handler
+}
+
+func discardTestLog() *logger.Logger {
+	return logger.New(io.Discard)
 }
 
 func readProxyResponse(t *testing.T, client net.Conn, method string, status int) *httpmsg.Response {

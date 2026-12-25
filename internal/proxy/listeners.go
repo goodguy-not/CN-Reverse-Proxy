@@ -2,33 +2,54 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"sync"
 
 	"cn-reverse-proxy/internal/config"
+	"cn-reverse-proxy/internal/logger"
 )
 
 type connectionHandler func(net.Conn)
 
 func Run(ctx context.Context, cfg config.Config) error {
+	return run(ctx, cfg, net.Listen)
+}
+
+func run(ctx context.Context, cfg config.Config, listen func(string, string) (net.Listener, error)) (err error) {
 	if ctx.Err() != nil {
 		return nil
 	}
-	handler, err := newHTTPHandler(cfg, nil)
+	sink, err := logger.Open(cfg.Logging.FilePath)
 	if err != nil {
 		return err
 	}
-	httpListener, tcpListener, err := openListeners(net.Listen, cfg.HTTPListenAddr, cfg.TCPListenAddr)
+	defer func() {
+		err = errors.Join(err, sink.Close())
+	}()
+
+	handler, err := newHTTPHandler(cfg, nil, sink)
 	if err != nil {
+		return err
+	}
+	httpListener, tcpListener, err := openListeners(listen, cfg.HTTPListenAddr, cfg.TCPListenAddr)
+	if err != nil {
+		logEvent(sink, logger.Record{Level: logger.Error, Event: "proxy_start_failed", Category: "listener_bind"})
 		return err
 	}
 
 	log.Printf("HTTP listening on %s", httpListener.Addr())
 	log.Printf("TCP/SSH listening on %s", tcpListener.Addr())
 
-	return serveListeners(ctx, httpListener, tcpListener, handler.handle, newTCPForwarder(cfg).handle)
+	logEvent(sink, logger.Record{Level: logger.Info, Event: "proxy_started"})
+	err = serveListeners(ctx, httpListener, tcpListener, handler.handle, newTCPForwarder(cfg, sink).handle)
+	if err != nil {
+		logEvent(sink, logger.Record{Level: logger.Error, Event: "proxy_listener_failed", Category: "listener_accept"})
+	}
+	logEvent(sink, logger.Record{Level: logger.Info, Event: "proxy_stopped"})
+	return err
 }
 
 func openListeners(listen func(string, string) (net.Listener, error), httpAddr, tcpAddr string) (net.Listener, net.Listener, error) {

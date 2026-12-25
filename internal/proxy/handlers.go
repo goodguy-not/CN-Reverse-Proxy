@@ -13,11 +13,14 @@ import (
 	"cn-reverse-proxy/internal/config"
 	"cn-reverse-proxy/internal/httpmsg"
 	"cn-reverse-proxy/internal/loadbalancer"
+	"cn-reverse-proxy/internal/logger"
 	"cn-reverse-proxy/internal/ratelimit"
 	"cn-reverse-proxy/internal/router"
 )
 
 type httpHandler struct {
+	log                    *logger.Logger
+	balancingPolicy        string
 	routes                 *router.Router
 	balancer               *loadbalancer.Balancer
 	limiter                *ratelimit.Limiter
@@ -28,7 +31,7 @@ type httpHandler struct {
 	downstreamWriteTimeout time.Duration
 }
 
-func newHTTPHandler(cfg config.Config, now func() time.Time) (*httpHandler, error) {
+func newHTTPHandler(cfg config.Config, now func() time.Time, sink *logger.Logger) (*httpHandler, error) {
 	balancer, err := loadbalancer.New(cfg.LoadBalancingPolicy, cfg.UpstreamGroups)
 	if err != nil {
 		return nil, fmt.Errorf("initialize HTTP load balancer: %w", err)
@@ -39,6 +42,8 @@ func newHTTPHandler(cfg config.Config, now func() time.Time) (*httpHandler, erro
 	}
 
 	return &httpHandler{
+		log:                    sink,
+		balancingPolicy:        cfg.LoadBalancingPolicy,
 		routes:                 router.New(cfg),
 		balancer:               balancer,
 		limiter:                limiter,
@@ -51,18 +56,33 @@ func newHTTPHandler(cfg config.Config, now func() time.Time) (*httpHandler, erro
 }
 
 func (h *httpHandler) handle(ctx context.Context, client net.Conn) {
-	status, retryAfter := h.process(ctx, client)
+	trace := &httpTrace{
+		ctx:   ctx,
+		log:   h.log,
+		start: time.Now(),
+		base: logger.Record{
+			RequestID: logger.NewID(),
+			Protocol:  "http",
+			ClientIP:  peerIP(client.RemoteAddr()),
+		},
+	}
+	defer trace.complete()
+
+	status, retryAfter := h.process(ctx, client, trace)
 	if status == "" || ctx.Err() != nil {
 		return
 	}
 	if err := client.SetWriteDeadline(time.Now().Add(h.downstreamWriteTimeout)); err != nil {
+		trace.report(timeoutCategory("downstream_write", err), "", 0)
 		return
 	}
 	head := "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n"
 	if retryAfter > 0 {
 		head += "Retry-After: " + strconv.FormatInt(retryAfter, 10) + "\r\n"
 	}
-	if _, err := io.WriteString(client, head+"\r\n"); err != nil {
+	writer := &downstreamWriter{destination: client, trace: trace, status: statusCode(status)}
+	if _, err := io.WriteString(writer, head+"\r\n"); err != nil {
+		trace.report(timeoutCategory("downstream_write", err), "", 0)
 		return
 	}
 
@@ -75,66 +95,60 @@ func (h *httpHandler) handle(ctx context.Context, client net.Conn) {
 	}
 }
 
-func (h *httpHandler) process(ctx context.Context, client net.Conn) (status string, retryAfter int64) {
+func (h *httpHandler) process(ctx context.Context, client net.Conn, trace *httpTrace) (status string, retryAfter int64) {
 	if err := client.SetReadDeadline(time.Now().Add(h.headerReadTimeout)); err != nil {
-		return "", 0
+		return trace.clientError(err, false, ""), 0
 	}
 	request, err := httpmsg.ReadRequest(bufio.NewReader(client))
 	if err != nil {
-		return clientErrorStatus(err), 0
+		return trace.clientError(err, false, ""), 0
 	}
+	trace.base.Method, trace.base.Host, trace.base.Path = request.Method, request.Host, request.Path
+	logEvent(h.log, trace.event(logger.Info, "http_request_received"))
 	if err := httpmsg.ValidateConnectionOptions(request.Headers); err != nil {
-		return clientErrorStatus(err), 0
+		return trace.clientError(err, false, ""), 0
 	}
 	if len(request.Headers.Values("Expect")) > 0 {
-		return "417 Expectation Failed", 0
+		const status = "417 Expectation Failed"
+		trace.report("unsupported_expectation", status, 0)
+		return status, 0
 	}
 
 	decision, err := h.limiter.Allow(client.RemoteAddr())
 	if err != nil {
-		return "500 Internal Server Error", 0
+		const status = "500 Internal Server Error"
+		trace.report("invalid_peer", status, 0)
+		return status, 0
 	}
 	if !decision.Allowed {
-		return "429 Too Many Requests", decision.RetryAfterSeconds
+		const status = "429 Too Many Requests"
+		trace.report("rate_limited", status, decision.RetryAfterSeconds)
+		return status, decision.RetryAfterSeconds
 	}
 
-	group, err := h.routes.Match(request)
+	match, err := h.routes.Match(request)
 	if errors.Is(err, router.ErrNoRoute) {
 		// Preserve malformed-body handling for requests with no route.
+		trace.report("route_not_found", "404 Not Found", 0)
 		if err := client.SetReadDeadline(time.Now().Add(h.bodyReadTimeout)); err != nil {
-			return "", 0
+			return trace.clientError(err, true, ""), 0
 		}
 		if _, err := io.Copy(io.Discard, request.Body); err != nil {
-			return clientErrorStatus(err), 0
+			return trace.clientError(err, true, ""), 0
 		}
 		return "404 Not Found", 0
 	}
 	if err != nil {
-		return badGateway, 0
+		return trace.gatewayError("route_selection", err), 0
 	}
 
-	destination, err := h.balancer.Next(group.Name)
+	destination, err := h.balancer.Next(match.Name)
+	trace.base.RouteHost, trace.base.PathPrefix = match.Host, match.PathPrefix
+	trace.base.UpstreamGroup, trace.base.BalancingPolicy = match.Name, h.balancingPolicy
+	trace.base.Upstream = destination
+	logEvent(h.log, trace.event(logger.Info, "http_route_selected"))
 	if err != nil {
-		return badGateway, 0
+		return trace.gatewayError("upstream_selection", err), 0
 	}
-	return h.forward(ctx, client, request, destination), 0
-}
-
-func clientErrorStatus(err error) string {
-	switch {
-	case errors.Is(err, httpmsg.ErrUnsupported):
-		return "501 Not Implemented"
-	case errors.Is(err, httpmsg.ErrUnsupportedVersion):
-		return "505 HTTP Version Not Supported"
-	case errors.Is(err, httpmsg.ErrTimeout):
-		return "408 Request Timeout"
-	case errors.Is(err, httpmsg.ErrHeaderTooLarge):
-		return "431 Request Header Fields Too Large"
-	case errors.Is(err, httpmsg.ErrStartLineTooLarge):
-		return "414 URI Too Long"
-	case errors.Is(err, httpmsg.ErrMalformed), errors.Is(err, io.ErrUnexpectedEOF):
-		return "400 Bad Request"
-	default:
-		return ""
-	}
+	return h.forward(ctx, client, request, destination, trace), 0
 }

@@ -3,11 +3,13 @@ services:
     build:
       context: .
       dockerfile: docker/proxy.Dockerfile
+    working_dir: /
     ports:
       - "127.0.0.1:18080:8080"
       - "127.0.0.1:12222:2222"
     volumes:
       - ./config/proxy.json:/etc/reverse-proxy.json:ro
+      - ./logs:/logs
     networks:
       lab:
         aliases:

@@ -56,6 +56,10 @@ func (cfg Config) validate() error {
 		return err
 	}
 
+	if strings.TrimSpace(cfg.Logging.FilePath) == "" {
+		return fmt.Errorf("logging.file_path must not be empty")
+	}
+
 	if err := validateUpstreamGroups(cfg.UpstreamGroups); err != nil {
 		return err
 	}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"time"
 
@@ -18,20 +17,20 @@ const (
 	maxInformationalResponses = 8
 )
 
-func (h *httpHandler) forward(ctx context.Context, client net.Conn, request *httpmsg.Request, destination string) string {
+func (h *httpHandler) forward(ctx context.Context, client net.Conn, request *httpmsg.Request, destination string, trace *httpTrace) string {
 	upstream, err := h.dialer.DialContext(ctx, "tcp", destination)
 	if err != nil {
-		return badGateway
+		return trace.gatewayError("upstream_dial", err)
 	}
 	defer upstream.Close()
 	stop := context.AfterFunc(ctx, func() { upstream.Close() })
 	defer stop()
 
 	if err := client.SetReadDeadline(time.Now().Add(h.bodyReadTimeout)); err != nil {
-		return ""
+		return trace.clientError(err, true, "")
 	}
 	if err := upstream.SetWriteDeadline(time.Now().Add(h.upstreamIOTimeout)); err != nil {
-		return badGateway
+		return trace.gatewayError("upstream_request_write", err)
 	}
 
 	outgoing := *request
@@ -40,40 +39,45 @@ func (h *httpHandler) forward(ctx context.Context, client net.Conn, request *htt
 		// Parser errors retain their client-side category through the encoder.
 		// An upstream socket write error does not have the client body marker.
 		if errors.Is(err, errClientBody) {
-			if status := clientErrorStatus(err); status != "" {
-				return status
-			}
-			return "400 Bad Request"
+			return trace.clientError(err, true, "400 Bad Request")
 		}
-		return badGateway
+		return trace.gatewayError("upstream_request_write", err)
 	}
 	if err := client.SetReadDeadline(time.Time{}); err != nil {
-		return ""
+		return trace.clientError(err, true, "")
 	}
 
 	// Start a fresh upstream deadline for the response head and body.
 	if err := upstream.SetDeadline(time.Now().Add(h.upstreamIOTimeout)); err != nil {
-		return badGateway
+		return trace.gatewayError("upstream_response_parse", err)
 	}
 	response, err := readFinalResponse(bufio.NewReader(upstream), request.Method)
 	if err != nil {
-		return badGateway
+		return trace.gatewayError("upstream_response_parse", err)
 	}
 	if err := upstream.SetReadDeadline(time.Now().Add(h.upstreamIOTimeout)); err != nil {
-		return badGateway
+		return trace.gatewayError("upstream_body_read", err)
 	}
 	if err := client.SetWriteDeadline(time.Now().Add(h.downstreamWriteTimeout)); err != nil {
+		trace.report(timeoutCategory("downstream_write", err), "", 0)
 		return ""
 	}
-	writer := &downstreamWriter{destination: client}
+	writer := &downstreamWriter{destination: client, trace: trace, status: response.StatusCode}
 	if err := httpmsg.WriteResponse(writer, response, request.Method); err != nil {
 		if !writer.attempted {
-			return badGateway
+			return trace.gatewayError("upstream_response_encode", err)
 		}
-		if ctx.Err() == nil {
-			logRelayFailure(err)
+		switch {
+		case writer.writeFailed:
+			trace.report(timeoutCategory("downstream_write", err), "", 0)
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			trace.report("upstream_body_truncated", "", 0)
+		default:
+			trace.report(timeoutCategory("upstream_body_read", err), "", 0)
 		}
+		return ""
 	}
+	trace.outcome = "relayed"
 	return ""
 }
 
@@ -110,26 +114,4 @@ func (r clientBodyReader) Read(p []byte) (int, error) {
 		return n, fmt.Errorf("%w: %w", errClientBody, err)
 	}
 	return n, err
-}
-
-type downstreamWriter struct {
-	destination io.Writer
-	attempted   bool
-}
-
-func (w *downstreamWriter) Write(p []byte) (int, error) {
-	// Even a failed write with no bytes reported can leave the socket unusable.
-	w.attempted = true
-	return w.destination.Write(p)
-}
-
-func logRelayFailure(err error) {
-	switch {
-	case errors.Is(err, io.ErrUnexpectedEOF):
-		log.Print("HTTP relay closed early: incomplete upstream body")
-	case errors.Is(err, httpmsg.ErrTimeout):
-		log.Print("HTTP relay closed early: upstream body read timed out")
-	default:
-		log.Print("HTTP relay closed early: invalid upstream body or downstream write failure")
-	}
 }

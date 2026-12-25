@@ -55,6 +55,9 @@
     "window_seconds": 60
   },
   "ssh_upstream": "ssh-server:22",
+  "logging": {
+    "file_path": "logs/proxy.log"
+  },
   "timeouts": {
     "header_read_seconds": 5,
     "body_read_seconds": 30,

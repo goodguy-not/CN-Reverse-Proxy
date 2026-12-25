@@ -162,7 +162,7 @@ func startTestTCPForwarder(t *testing.T, destination string) (addr string, stop 
 		SSHUpstream: destination,
 		Timeouts:    config.Timeouts{UpstreamConnectSeconds: 2},
 	}
-	_, addr, stop = startTestReceiver(t, ignoreTestConnection, newTCPForwarder(cfg).handle)
+	_, addr, stop = startTestReceiver(t, ignoreTestConnection, newTCPForwarder(cfg, discardTestLog()).handle)
 	return addr, stop
 }
 

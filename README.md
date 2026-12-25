@@ -4,7 +4,8 @@ Computer Networks Course Project - Phase 1
 
 A socket-based reverse proxy written in Go for a Docker Compose lab. Phase 1
 includes HTTP parsing, routing, request forwarding, response relay, Round Robin
-load balancing, per-IP fixed-window rate limiting, and raw TCP forwarding for SSH.
+load balancing, per-IP fixed-window rate limiting, raw TCP forwarding for SSH,
+and persistent correlated logging.
 
 ## Status
 
@@ -54,9 +55,10 @@ load balancing, per-IP fixed-window rate limiting, and raw TCP forwarding for SS
 - The TCP listener relays bytes between the client and the configured SSH
   destination, including TCP half-closes in either direction.
 
-### Planned for later milestones
+### Milestone 8
 
-- Request logging
+- The proxy appends correlated HTTP and TCP lifecycle records to a persistent
+  JSON Lines log.
 
 ## Services
 
@@ -76,6 +78,7 @@ The SSH server and demo HTTP services are reachable within the Docker network.
 ```mermaid
 flowchart LR
     host["Windows host"] -->|"127.0.0.1 ports 18080 and 12222"| proxy
+    proxy -->|"JSON Lines bind mount"| logs["Host logs/proxy.log"]
     subgraph lab["Docker bridge network lab"]
         client1["client1"] -->|"HTTP and SSH via proxy"| proxy["proxy:8080 and :2222<br/>HTTP: per-IP admission → routing → Round Robin<br/>alpha.test · beta.test"]
         client2["client2"] -->|"HTTP and TCP checks"| proxy
@@ -100,6 +103,7 @@ internal/router/       Host, method, and path matching for configured groups
 internal/loadbalancer/ Round Robin state per upstream group
 internal/ratelimit/    Shared per-IP fixed-window admission
 internal/proxy/        Listener lifecycle, HTTP and TCP relays, and raw socket tests
+internal/logger/       Concurrent JSON Lines file logger and correlation IDs
 config/proxy.json      Lab configuration
 docker/                Proxy, demo HTTP, client, and SSH server Dockerfiles
 docker-compose.yml     Seven-service topology
@@ -125,6 +129,7 @@ a listener port in the lab, update the corresponding container port mapping.
 | `rate_limit.max_requests` | Fixed-window request cap per client IP | Defaults to `100` |
 | `rate_limit.window_seconds` | Fixed-window length in seconds | Defaults to `60` |
 | `ssh_upstream` | Required TCP/SSH forwarding destination | `ssh-server:22` in the lab |
+| `logging.file_path` | Persistent JSON Lines file | Defaults to `logs/proxy.log` |
 | `timeouts.header_read_seconds` | Downstream request-header read budget | Defaults to `5` |
 | `timeouts.body_read_seconds` | Downstream request-body read budget | Defaults to `30` |
 | `timeouts.upstream_connect_seconds` | Upstream DNS and TCP connection budget for HTTP and SSH | Defaults to `3` |
@@ -211,6 +216,62 @@ listeners, waits for the accept loops to exit, then closes the active sockets
 so blocked handlers can return. Established upstream sockets also close on
 cancellation. The receiver waits for handlers before exiting. An unexpected
 accept error triggers the same cleanup and is returned to the entry point.
+
+## Persistent logs and correlation
+
+The proxy opens its log before binding either listener. The logger serializes
+synchronous append writes under one mutex. The receiver waits for HTTP and
+TCP handlers to finish their final records on shutdown, then the proxy closes
+the file. An open failure prevents startup. Write failures are reported to
+stderr while the proxy continues serving traffic.
+
+Omitting `logging` or `logging.file_path` selects `logs/proxy.log`. An empty or
+whitespace-only path is invalid. The path is relative to the process’s working
+directory unless it is absolute. From the repository root, the local file is
+`logs/proxy.log`. Compose runs the proxy from `/` and mounts the host's
+`./logs` directory at `/logs`, so the container writes
+`/logs/proxy.log` and PowerShell can read `.\logs\proxy.log`. The bind mount
+preserves the file across container recreation. The proxy creates missing
+parent directories. Generated logs are excluded from Git and Docker build
+contexts.
+
+Each line is a separate JSON object with a UTC timestamp, an `INFO`, `WARN`,
+or `ERROR` level, and an event name. HTTP uses an internally generated
+`request_id`. Raw TCP uses an internally generated `connection_id`. Related
+events keep the same ID. The proxy records the TCP peer IP and leaves
+forwarding headers as defined by the encoders.
+
+| Lifecycle | Events |
+| --- | --- |
+| HTTP | `http_request_received`, `http_route_selected`, `http_response_ready`, `http_error`, `http_request_completed` |
+| TCP and SSH | `tcp_connection_accepted`, `tcp_upstream_dial`, `tcp_upstream_connected`, `tcp_upstream_failed`, `tcp_forward_failed`, `tcp_connection_completed` |
+| Proxy | `proxy_started`, `proxy_start_failed`, `proxy_listener_failed`, `proxy_stopped` |
+
+For HTTP, the receive record contains the method, original Host, and parsed
+path with the query removed. The route record includes the matched host and
+prefix, group, policy, and selected destination. A request rejected by the
+rate limiter logs `429` and `retry_after_seconds` before any routing occurs.
+The response-ready event is written immediately before the first downstream
+write for a final response. The completion record includes the status only
+when the complete status line was written. It also reports duration and
+outcome. For example, a truncated response may have status `200` and outcome
+`failed`. A successful relay has outcome `relayed`, including when the
+upstream returns an HTTP error status.
+
+TCP completions report duration, outcome, and byte counts in both directions.
+HTTP and TCP failures use stable categories such as `malformed_request`,
+`upstream_dial`, and `tcp_forward`, with messages derived from those categories.
+The logs exclude raw error input, query
+strings, bodies, authorization and cookie headers, and SSH payloads.
+
+The following illustrative records show one successful HTTP request.
+
+```jsonl
+{"timestamp":"2026-03-16T10:15:30.001Z","level":"INFO","event":"http_request_received","request_id":"KQ3TW2SHV4GTBJC63ZKNQGYDZE","protocol":"http","client_ip":"172.18.0.4","method":"GET","host":"alpha.test:8080","path":"/"}
+{"timestamp":"2026-03-16T10:15:30.002Z","level":"INFO","event":"http_route_selected","request_id":"KQ3TW2SHV4GTBJC63ZKNQGYDZE","protocol":"http","client_ip":"172.18.0.4","method":"GET","host":"alpha.test:8080","path":"/","route_host":"alpha.test","path_prefix":"/","upstream_group":"frontend1","balancing_policy":"round_robin","upstream":"frontend1:3000"}
+{"timestamp":"2026-03-16T10:15:30.008Z","level":"INFO","event":"http_response_ready","request_id":"KQ3TW2SHV4GTBJC63ZKNQGYDZE","protocol":"http","client_ip":"172.18.0.4","method":"GET","host":"alpha.test:8080","path":"/","route_host":"alpha.test","path_prefix":"/","upstream_group":"frontend1","balancing_policy":"round_robin","upstream":"frontend1:3000","status":200}
+{"timestamp":"2026-03-16T10:15:30.009Z","level":"INFO","event":"http_request_completed","request_id":"KQ3TW2SHV4GTBJC63ZKNQGYDZE","protocol":"http","client_ip":"172.18.0.4","method":"GET","host":"alpha.test:8080","path":"/","route_host":"alpha.test","path_prefix":"/","upstream_group":"frontend1","balancing_policy":"round_robin","upstream":"frontend1:3000","status":200,"outcome":"relayed","duration_ms":8}
+```
 
 ## Raw TCP and SSH forwarding
 
@@ -431,6 +492,53 @@ curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/health
 
 The two root requests should show different frontends, and the health check
 should print `ok`.
+
+### Verify persistent logs
+
+After building and starting the services above, run these commands in
+PowerShell. Expect `200 OK`, `404 Not Found`, and `502 Bad Gateway`,
+respectively. The last Docker command restores Frontend 1.
+
+```powershell
+docker compose exec -T client1 curl -i http://alpha.test:8080/
+docker compose exec -T client1 curl -i http://proxy:8080/ -H "Host: unknown.test"
+docker compose stop frontend1
+docker compose exec -T client1 curl -i http://alpha.test:8080/
+docker compose start frontend1
+```
+
+The following SSH command should print the server hostname and close the
+connection, leaving a correlated TCP completion with byte counts. Enter the
+lab password `reverse-proxy-lab` when prompted.
+
+```powershell
+docker compose exec client1 ssh -o StrictHostKeyChecking=accept-new -p 2222 labuser@proxy hostname
+```
+
+Inspect the same append-only file from inside and outside the container.
+
+```powershell
+docker compose exec -T proxy cat /logs/proxy.log
+Get-Content .\logs\proxy.log -Tail 30
+```
+
+Read and filter JSON Lines by one successful HTTP request ID. Keep the same
+PowerShell session for the recreation check.
+
+```powershell
+$records = Get-Content .\logs\proxy.log | ForEach-Object { $_ | ConvertFrom-Json }
+$id = ($records | Where-Object { $_.event -eq 'http_request_completed' -and $_.status -eq 200 } | Select-Object -Last 1).request_id
+$records | Where-Object { $_.request_id -eq $id } | Format-Table timestamp, event, status, outcome
+
+docker compose up -d --no-build --force-recreate --no-deps proxy
+docker compose exec -T client1 curl -i http://alpha.test:8080/
+$recordsAfter = Get-Content .\logs\proxy.log | ForEach-Object { $_ | ConvertFrom-Json }
+$recordsAfter | Where-Object { $_.request_id -eq $id } | Format-Table timestamp, event, status, outcome
+Get-Content .\logs\proxy.log -Tail 10
+```
+
+Expect the original four lifecycle records for `$id` to remain in the file
+and the new request to append records under a different ID.
 
 ### Verify Round Robin
 

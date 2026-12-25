@@ -108,7 +108,7 @@ func TestReceiverForwardsHTTPWhileTCPIsActive(t *testing.T) {
 	})
 	cfg := testHTTPConfig(upstream)
 	cfg.SSHUpstream = startRawUpstream(t, echoTestTCP)
-	httpAddr, tcpAddr, _ := startTestReceiver(t, mustHTTPHandler(t, cfg, nil).handle, newTCPForwarder(cfg).handle)
+	httpAddr, tcpAddr, _ := startTestReceiver(t, mustHTTPHandler(t, cfg, nil).handle, newTCPForwarder(cfg, discardTestLog()).handle)
 
 	tcp := dialTestReceiver(t, tcpAddr)
 	requireTCPEcho(t, tcp, []byte("before HTTP"))

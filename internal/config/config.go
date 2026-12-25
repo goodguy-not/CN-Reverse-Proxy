@@ -16,6 +16,7 @@ type Config struct {
 	RateLimit           RateLimit           `json:"rate_limit"`
 	SSHUpstream         string              `json:"ssh_upstream"`
 	Timeouts            Timeouts            `json:"timeouts"`
+	Logging             Logging             `json:"logging"`
 }
 
 type Route struct {
@@ -28,6 +29,10 @@ type Route struct {
 type RateLimit struct {
 	MaxRequests   int   `json:"max_requests"`
 	WindowSeconds int64 `json:"window_seconds"`
+}
+
+type Logging struct {
+	FilePath string `json:"file_path"`
 }
 
 type Timeouts struct {
@@ -50,6 +55,7 @@ func Load(path string) (Config, error) {
 		TCPListenAddr:       ":2222",
 		LoadBalancingPolicy: "round_robin",
 		RateLimit:           RateLimit{MaxRequests: 100, WindowSeconds: 60},
+		Logging:             Logging{FilePath: "logs/proxy.log"},
 		Timeouts: Timeouts{
 			HeaderReadSeconds:      5,
 			BodyReadSeconds:        30,

@@ -20,7 +20,14 @@ type Group struct {
 	Destinations []string
 }
 
+type Match struct {
+	Group
+	Host       string
+	PathPrefix string
+}
+
 type rule struct {
+	host    string
 	prefix  string
 	methods []string
 	group   Group
@@ -41,6 +48,7 @@ func New(cfg config.Config) *Router {
 	for _, route := range cfg.Routes {
 		host := normalizeHost(route.Host)
 		r.byHost[host] = append(r.byHost[host], rule{
+			host:    route.Host,
 			prefix:  route.PathPrefix,
 			methods: slices.Clone(route.Methods),
 			group:   groups[route.Upstream],
@@ -49,8 +57,8 @@ func New(cfg config.Config) *Router {
 	return r
 }
 
-// Match returns the group for the longest eligible path prefix.
-func (r *Router) Match(request *httpmsg.Request) (Group, error) {
+// Match returns the longest eligible rule and its upstream group.
+func (r *Router) Match(request *httpmsg.Request) (Match, error) {
 	host := normalizeHost(request.Host)
 	var best rule
 	for _, candidate := range r.byHost[host] {
@@ -62,9 +70,13 @@ func (r *Router) Match(request *httpmsg.Request) (Group, error) {
 		best = candidate
 	}
 	if best.prefix == "" {
-		return Group{}, fmt.Errorf("%w for %s %s on %q", ErrNoRoute, request.Method, request.Path, host)
+		return Match{}, fmt.Errorf("%w for %s %s on %q", ErrNoRoute, request.Method, request.Path, host)
 	}
-	return Group{Name: best.group.Name, Destinations: slices.Clone(best.group.Destinations)}, nil
+	return Match{
+		Group:      Group{Name: best.group.Name, Destinations: slices.Clone(best.group.Destinations)},
+		Host:       best.host,
+		PathPrefix: best.prefix,
+	}, nil
 }
 
 func matchesPrefix(path, prefix string) bool {

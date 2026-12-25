@@ -52,6 +52,7 @@ func TestLoadValidConfig(t *testing.T) {
 		LoadBalancingPolicy: "round_robin",
 		RateLimit:           RateLimit{MaxRequests: 100, WindowSeconds: 60},
 		SSHUpstream:         "ssh-server:22",
+		Logging:             Logging{FilePath: "logs/proxy.log"},
 		Timeouts: Timeouts{
 			HeaderReadSeconds:      5,
 			BodyReadSeconds:        30,
@@ -70,6 +71,7 @@ func TestLoadConfigOverrides(t *testing.T) {
   "http_listen_addr": "127.0.0.1:8081",
   "tcp_listen_addr": "[::1]:2223",
   "rate_limit": {"max_requests": 3},
+  "logging": {"file_path": "runtime/override.log"},
   "timeouts": {"header_read_seconds": 2, "upstream_connect_seconds": 1, "upstream_io_seconds": 7}
 `))
 	if err != nil {
@@ -81,6 +83,9 @@ func TestLoadConfigOverrides(t *testing.T) {
 	if want := (RateLimit{MaxRequests: 3, WindowSeconds: 60}); cfg.RateLimit != want {
 		t.Errorf("rate_limit = %+v, want %+v", cfg.RateLimit, want)
 	}
+	if cfg.Logging.FilePath != "runtime/override.log" {
+		t.Errorf("logging.file_path = %q, want runtime/override.log", cfg.Logging.FilePath)
+	}
 	wantTimeouts := Timeouts{
 		HeaderReadSeconds:      2,
 		BodyReadSeconds:        30,
@@ -90,6 +95,29 @@ func TestLoadConfigOverrides(t *testing.T) {
 	}
 	if cfg.Timeouts != wantTimeouts {
 		t.Errorf("timeouts = %+v, want %+v", cfg.Timeouts, wantTimeouts)
+	}
+}
+
+func TestLoadLoggingFilePath(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{"omitted logging", validConfig, "logs/proxy.log"},
+		{"omitted file path", withSettings(`"logging": {}`), "logs/proxy.log"},
+		{"explicit override", withSettings(`"logging": {"file_path": "/logs/custom.log"}`), "/logs/custom.log"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := loadText(t, tt.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Logging.FilePath; got != tt.want {
+				t.Errorf("logging.file_path = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -188,6 +216,16 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 			name: "overflowing downstream write timeout",
 			data: withSettings(`"timeouts": {"downstream_write_seconds": 9223372037}`),
 			want: "timeouts.downstream_write_seconds",
+		},
+		{
+			name: "empty log file path",
+			data: withSettings(`"logging": {"file_path": " "}`),
+			want: "logging.file_path",
+		},
+		{
+			name: "empty string log file path",
+			data: withSettings(`"logging": {"file_path": ""}`),
+			want: "logging.file_path must not be empty",
 		},
 		{
 			name: "empty route host",
