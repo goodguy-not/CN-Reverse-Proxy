@@ -106,7 +106,7 @@ func TestReceiverForwardingAndTCPPlaceholder(t *testing.T) {
 		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
 		return err
 	})
-	httpAddr, tcpAddr, _ := startTestReceiver(t, testHTTPHandler(upstream).handle, handleTCP)
+	httpAddr, tcpAddr, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
 
 	conn := dialTestReceiver(t, httpAddr)
 	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: alpha.test\r\n\r\n")
@@ -152,7 +152,12 @@ func withoutContext(handler connectionHandler) func(context.Context, net.Conn) {
 
 func startTestReceiver(t *testing.T, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) (httpAddr, tcpAddr string, stop func()) {
 	t.Helper()
-	httpListener, tcpListener, err := openListeners(net.Listen, "127.0.0.1:0", "127.0.0.1:0")
+	return startTestReceiverOn(t, "127.0.0.1:0", httpHandler, tcpHandler)
+}
+
+func startTestReceiverOn(t *testing.T, httpBind string, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) (httpAddr, tcpAddr string, stop func()) {
+	t.Helper()
+	httpListener, tcpListener, err := openListeners(net.Listen, httpBind, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,8 +3,8 @@
 Computer Networks Course Project - Phase 1
 
 A socket-based reverse proxy written in Go for a Docker Compose lab. Phase 1
-includes HTTP parsing, routing, request forwarding, and response relay.
-Load balancing, rate limiting, TCP/SSH tunneling, and request logging are planned.
+includes HTTP parsing, routing, request forwarding, response relay, Round Robin
+load balancing, and per-IP fixed-window rate limiting.
 
 ## Status
 
@@ -41,14 +41,18 @@ Load balancing, rate limiting, TCP/SSH tunneling, and request logging are planne
 
 ### Milestone 5
 
-- The proxy opens a raw TCP connection to the first destination in the matched
-  group and streams the request and final response.
+- The proxy streams requests and final responses over raw TCP connections.
 - Both frontends serve their own page at `/balanced` and expose `GET /inspect`
   for the lab header-rewriting demonstration.
 
+### Milestone 6
+
+- Round Robin rotates once per admitted request within the selected upstream group.
+- A shared fixed-window limiter returns `429` when a TCP peer IP exhausts its quota.
+
 ### Planned for later milestones
 
-- Round-robin load balancing, fixed-window rate limiting, and request logging
+- Request logging
 - TCP forwarding and SSH tunneling
 
 ## Services
@@ -70,11 +74,11 @@ The SSH server and demo HTTP services are reachable within the Docker network.
 flowchart LR
     host["Windows host"] -->|"127.0.0.1 ports 18080 and 12222"| proxy
     subgraph lab["Docker bridge network lab"]
-        client1["client1"] -->|"HTTP and TCP checks"| proxy["proxy:8080 and :2222<br/>alpha.test · beta.test"]
+        client1["client1"] -->|"HTTP and TCP checks"| proxy["proxy:8080 and :2222<br/>HTTP: per-IP admission → routing → Round Robin<br/>alpha.test · beta.test"]
         client2["client2"] -->|"HTTP and TCP checks"| proxy
         client2 -->|"Direct lab login"| ssh["ssh-server:22"]
-        proxy <-->|"alpha.test and first balanced destination"| frontend1["frontend1:3000"]
-        proxy <-->|"beta.test"| frontend2["frontend2:3000"]
+        proxy <-->|"alpha.test and balanced rotation"| frontend1["frontend1:3000"]
+        proxy <-->|"beta.test and balanced rotation"| frontend2["frontend2:3000"]
         proxy <-->|"alpha.test /health and /echo"| backend["backend:3000"]
         frontend1 -->|"GET /health"| backend
         frontend2 -->|"GET /health"| backend
@@ -84,17 +88,19 @@ flowchart LR
 ## Project structure
 
 ```text
-cmd/proxy/          Proxy entry point, configuration startup, and signal handling
-cmd/demo-http/      Shared frontend and backend entry point
-internal/config/    Configuration schema, validation, and unit tests
-internal/httpmsg/   HTTP/1.1 parser, encoders, streaming framing, and unit tests
-internal/router/    Host, method, and path matching for configured groups
-internal/proxy/     TCP receiver, HTTP forwarder, relay, and raw socket tests
-config/proxy.json   Lab configuration
-docker/             Proxy, demo HTTP, client, and SSH server Dockerfiles
-docker-compose.yml  Seven-service topology
-.gitattributes      LF line endings for text files
-go.mod              Go 1.24 module
+cmd/proxy/             Proxy entry point, configuration startup, and signal handling
+cmd/demo-http/         Shared frontend and backend entry point
+internal/config/       Configuration schema, validation, and unit tests
+internal/httpmsg/      HTTP/1.1 parser, encoders, streaming framing, and unit tests
+internal/router/       Host, method, and path matching for configured groups
+internal/loadbalancer/ Round Robin state per upstream group
+internal/ratelimit/    Shared per-IP fixed-window admission
+internal/proxy/        TCP receiver, HTTP forwarder, relay, and raw socket tests
+config/proxy.json      Lab configuration
+docker/                Proxy, demo HTTP, client, and SSH server Dockerfiles
+docker-compose.yml     Seven-service topology
+.gitattributes         LF line endings for text files
+go.mod                 Go 1.24 module
 ```
 
 ## Proxy configuration
@@ -111,9 +117,9 @@ a listener port in the lab, update the corresponding container port mapping.
 | `tcp_listen_addr` | TCP/SSH bind address | Defaults to `:2222` |
 | `upstream_groups` | Required object mapping group names to nonempty lists of `host:port` destinations | See the lab routes below |
 | `routes` | Required list of rules with `host`, `path_prefix`, `upstream`, and optional `methods` | See the lab routes below |
-| `load_balancing_policy` | Policy planned for all groups | Defaults to `round_robin`, the only accepted policy |
-| `rate_limit.max_requests` | Planned fixed-window request cap per client IP | Defaults to `100` |
-| `rate_limit.window_seconds` | Planned fixed-window length in seconds | Defaults to `60` |
+| `load_balancing_policy` | Destination selection policy for all groups | Defaults to `round_robin`, the only accepted policy |
+| `rate_limit.max_requests` | Fixed-window request cap per client IP | Defaults to `100` |
+| `rate_limit.window_seconds` | Fixed-window length in seconds | Defaults to `60` |
 | `ssh_upstream` | Required SSH destination | `ssh-server:22` in the lab |
 | `timeouts.header_read_seconds` | Downstream request-header read budget | Defaults to `5` |
 | `timeouts.body_read_seconds` | Downstream request-body read budget | Defaults to `30` |
@@ -124,15 +130,14 @@ a listener port in the lab, update the corresponding container port mapping.
 Listener addresses may omit the host to bind to all interfaces. Upstream
 addresses require a hostname or IP address and a port. Use brackets around
 IPv6 literals in addresses with ports. Ports must be between 1 and 65535.
-Configuration validation checks address syntax without resolving DNS. To
-prepare the final rate-limit demonstration, set `rate_limit.max_requests` to
-`3` and keep `rate_limit.window_seconds` at `60`.
+Configuration validation checks address syntax without resolving DNS and
+requires positive rate-limit settings.
 
 ### Lab routes
 
 The router loads these rules from JSON. A match returns the configured upstream
-group and its destinations. The forwarder uses only the first destination,
-so `alpha.test/balanced` currently goes to Frontend 1.
+group and its destinations. The Round Robin selector chooses the next
+destination in that group.
 
 | Host | Path prefix | Methods | Upstream group | Destinations |
 | --- | --- | --- | --- | --- |
@@ -155,6 +160,40 @@ omitted or empty methods list allows all methods, and method names are
 case-sensitive. Startup validation rejects rules with the same normalized host
 and path prefix when their permitted methods overlap.
 
+## Round Robin and fixed-window admission
+
+The proxy builds one Round Robin selector at startup from
+`upstream_groups` and `load_balancing_policy`. Each group has its own next
+index, protected by a mutex. Selection starts at index zero, advances in the
+configured order, and wraps after the last destination. Routes that name the
+same group share its index. The selection lock is released before dialing.
+
+With a fresh proxy, four requests to `alpha.test/balanced` return
+Frontend 1, Frontend 2, Frontend 1, and Frontend 2 in order. A group with a
+single destination always selects that destination. Each admitted matching
+request gets one dial attempt to its selected destination. A failed
+destination consumes the turn and returns `502`. Automatic failover and
+retries are outside this milestone.
+
+One shared fixed-window limiter tracks counts by TCP peer IP across all HTTP
+routes. It ignores the source port and all forwarded identity headers. IPv4
+and IPv4-mapped IPv6 use the same key. Native IPv6 addresses use their
+normalized binary form. The TCP/SSH listener bypasses HTTP admission.
+
+Windows begin when the limiter is initialized and advance by whole configured
+window durations. Inside one lock, the next request at or after a boundary
+replaces the old counters and checks the new quota. Rejected requests leave
+the count at its cap. Requests with malformed or unsupported headers are
+rejected before admission. An admitted request counts even if routing,
+body parsing, or forwarding later fails.
+
+After quota exhaustion, the proxy returns an empty `429 Too Many Requests`
+with `Content-Length: 0` and `Connection: close`. `Retry-After` is the number of
+seconds remaining until the next boundary, rounded up. Rejection happens
+before route lookup or backend selection. Connection cleanup discards at
+most 32 KiB for up to 250 ms, so the proxy can return `429` without waiting
+for the rejected upload.
+
 ## Receiver lifecycle
 
 The proxy opens both listeners before accepting connections. If the second
@@ -173,15 +212,16 @@ accept error triggers the same cleanup and is returned to the entry point.
 
 1. The receiver parses one client request head and validates its framing and
    connection options. Requests with `Expect` receive `417`.
-2. The router selects a configured group. The forwarder dials only the first
-   destination in that group using `net.Dialer.DialContext`.
-3. The request encoder writes the rewritten head and streams the request body
+2. The fixed-window limiter either admits the TCP peer or returns `429`.
+3. The router matches the group. Round Robin selects one destination, and the
+   forwarder dials it using `net.Dialer.DialContext`.
+4. The request encoder writes the rewritten head and streams the request body
    directly from the client to the upstream socket. The proxy uses bounded
    buffers for transfer, and the request body has a single reader.
-4. The response parser uses the original request method to interpret upstream
+5. The response parser uses the original request method to interpret upstream
    framing. It skips up to eight informational responses. A protocol switch
    (`101`) or a ninth informational response produces `502`.
-5. The response encoder relays the final status, end-to-end headers, and body.
+6. The response encoder relays the final status, end-to-end headers, and body.
    It writes bodyless responses without reading a body. Close-delimited
    responses end when the upstream closes and the proxy closes downstream.
 
@@ -244,12 +284,12 @@ upgraded protocol bytes unread. HTTP/1.0, HTTP/2, and HTTP/3 are outside this
 milestone.
 
 The receiver closes each HTTP connection after one response. It uses
-`timeouts.header_read_seconds` for header reads and gives body streaming a fresh
-deadline of the same duration. It returns `400` for malformed messages,
+`timeouts.header_read_seconds` for header reads and
+`timeouts.body_read_seconds` for client body streaming. It returns `400` for malformed messages,
 `408` for read timeouts, `414` for excessive start lines, `431` for excessive
 headers or trailers, `417` for `Expect` fields including `100-continue`,
-`501` for unsupported HTTP features, `404` when no route matches, and `505` for
-unsupported HTTP versions.
+`429` for exhausted quotas, `501` for unsupported HTTP features, `404` when no
+route matches, and `505` for unsupported HTTP versions.
 
 ### Raw request examples
 
@@ -347,7 +387,7 @@ field. The caller owns the connection and closes it after a final response
 or an encoding error. Bodyless responses never read the body reader.
 [RFC 9112 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-## Verify Milestone 5
+## Verify Milestone 6
 
 Run from the repository root in PowerShell. Tests use in-memory streams and
 ephemeral loopback listeners. Initial Alpine image builds need access to the
@@ -360,12 +400,46 @@ docker compose up -d --build
 docker compose ps
 curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/
 curl.exe -fsS -H "Host: beta.test" http://127.0.0.1:18080/
-curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/balanced
 curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/health
 ```
 
-The two root requests should show different frontends. The balanced URL should
-show Frontend 1 every time, and the health check should print `ok`.
+The two root requests should show different frontends, and the health check
+should print `ok`.
+
+### Verify Round Robin
+
+On a fresh proxy, run four requests to the balanced route from PowerShell.
+
+```powershell
+1..4 | ForEach-Object {
+    docker compose exec -T client1 curl -fsS http://alpha.test:8080/balanced | Select-String '<h1>'
+}
+```
+
+Expect Frontend 1, Frontend 2, Frontend 1, and Frontend 2 in order.
+
+### Verify the per-IP quota
+
+In `config/proxy.json`, temporarily set `rate_limit.max_requests` to `3` and
+keep `rate_limit.window_seconds` at `60`. Recreate only the proxy and issue
+the requests within its first window.
+
+```powershell
+docker compose up -d --no-build --force-recreate --no-deps proxy
+1..4 | ForEach-Object {
+    docker compose exec -T client1 curl -sS -i http://alpha.test:8080/balanced
+}
+docker compose exec -T client2 curl -sS -i http://alpha.test:8080/balanced
+```
+
+Client 1 gets three `200 OK` responses followed by `429 Too Many Requests`
+with `Retry-After`. Client 2 still gets `200 OK` and Frontend 2 because the
+rejected request left the next destination in place. Once the advertised
+retry period has elapsed, client 1 can send successful requests again.
+
+Restore `rate_limit.max_requests` to `100` and keep
+`rate_limit.window_seconds` at `60`, then recreate the proxy with
+`docker compose up -d --no-build --force-recreate --no-deps proxy`.
 
 ### Verify binary echo
 

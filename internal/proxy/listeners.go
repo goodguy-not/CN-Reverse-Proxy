@@ -16,6 +16,10 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	handler, err := newHTTPHandler(cfg, nil)
+	if err != nil {
+		return err
+	}
 	httpListener, tcpListener, err := openListeners(net.Listen, cfg.HTTPListenAddr, cfg.TCPListenAddr)
 	if err != nil {
 		return err
@@ -24,7 +28,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	log.Printf("HTTP listening on %s", httpListener.Addr())
 	log.Printf("TCP/SSH listening on %s (close-only placeholder)", tcpListener.Addr())
 
-	return serveListeners(ctx, httpListener, tcpListener, newHTTPHandler(cfg).handle, handleTCP)
+	return serveListeners(ctx, httpListener, tcpListener, handler.handle, handleTCP)
 }
 
 func openListeners(listen func(string, string) (net.Listener, error), httpAddr, tcpAddr string) (net.Listener, net.Listener, error) {

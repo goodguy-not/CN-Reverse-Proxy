@@ -25,7 +25,7 @@ func TestReceiverHTTPStatus(t *testing.T) {
 		_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 		return err
 	})
-	httpAddr, _, _ := startTestReceiver(t, testHTTPHandler(upstream).handle, handleTCP)
+	httpAddr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
 
 	const get = "GET / HTTP/1.1\r\n"
 	const post = "POST /echo HTTP/1.1\r\nHost: alpha.test\r\n"
@@ -73,7 +73,7 @@ func TestReceiverHTTPStatus(t *testing.T) {
 }
 
 func TestReceiverHTTPReadTimeout(t *testing.T) {
-	handler := testHTTPHandler()
+	handler := testHTTPHandler(t)
 	handler.headerReadTimeout = 100 * time.Millisecond
 	httpAddr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
 
@@ -81,9 +81,19 @@ func TestReceiverHTTPReadTimeout(t *testing.T) {
 	requireHTTPStatus(t, conn, "408 Request Timeout")
 }
 
-func testHTTPHandler(destinations ...string) *httpHandler {
-	return newHTTPHandler(config.Config{
-		UpstreamGroups: map[string][]string{"test": destinations},
+func testHTTPHandler(t *testing.T, destinations ...string) *httpHandler {
+	t.Helper()
+	if len(destinations) == 0 {
+		destinations = []string{"127.0.0.1:65535"}
+	}
+	return mustHTTPHandler(t, testHTTPConfig(destinations...), nil)
+}
+
+func testHTTPConfig(destinations ...string) config.Config {
+	return config.Config{
+		LoadBalancingPolicy: "round_robin",
+		RateLimit:           config.RateLimit{MaxRequests: 100, WindowSeconds: 60},
+		UpstreamGroups:      map[string][]string{"test": destinations},
 		Routes: []config.Route{
 			{Host: "alpha.test", PathPrefix: "/", Upstream: "test"},
 		},
@@ -94,7 +104,16 @@ func testHTTPHandler(destinations ...string) *httpHandler {
 			UpstreamIOSeconds:      5,
 			DownstreamWriteSeconds: 5,
 		},
-	})
+	}
+}
+
+func mustHTTPHandler(t *testing.T, cfg config.Config, now func() time.Time) *httpHandler {
+	t.Helper()
+	handler, err := newHTTPHandler(cfg, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
 }
 
 func readProxyResponse(t *testing.T, client net.Conn, method string, status int) *httpmsg.Response {

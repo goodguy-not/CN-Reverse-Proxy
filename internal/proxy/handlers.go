@@ -4,17 +4,23 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"time"
 
 	"cn-reverse-proxy/internal/config"
 	"cn-reverse-proxy/internal/httpmsg"
+	"cn-reverse-proxy/internal/loadbalancer"
+	"cn-reverse-proxy/internal/ratelimit"
 	"cn-reverse-proxy/internal/router"
 )
 
 type httpHandler struct {
 	routes                 *router.Router
+	balancer               *loadbalancer.Balancer
+	limiter                *ratelimit.Limiter
 	dialer                 net.Dialer
 	headerReadTimeout      time.Duration
 	bodyReadTimeout        time.Duration
@@ -22,26 +28,41 @@ type httpHandler struct {
 	downstreamWriteTimeout time.Duration
 }
 
-func newHTTPHandler(cfg config.Config) *httpHandler {
+func newHTTPHandler(cfg config.Config, now func() time.Time) (*httpHandler, error) {
+	balancer, err := loadbalancer.New(cfg.LoadBalancingPolicy, cfg.UpstreamGroups)
+	if err != nil {
+		return nil, fmt.Errorf("initialize HTTP load balancer: %w", err)
+	}
+	limiter, err := ratelimit.New(cfg.RateLimit.MaxRequests, time.Duration(cfg.RateLimit.WindowSeconds)*time.Second, now)
+	if err != nil {
+		return nil, fmt.Errorf("initialize HTTP rate limiter: %w", err)
+	}
+
 	return &httpHandler{
 		routes:                 router.New(cfg),
+		balancer:               balancer,
+		limiter:                limiter,
 		dialer:                 net.Dialer{Timeout: time.Duration(cfg.Timeouts.UpstreamConnectSeconds) * time.Second},
 		headerReadTimeout:      time.Duration(cfg.Timeouts.HeaderReadSeconds) * time.Second,
 		bodyReadTimeout:        time.Duration(cfg.Timeouts.BodyReadSeconds) * time.Second,
 		upstreamIOTimeout:      time.Duration(cfg.Timeouts.UpstreamIOSeconds) * time.Second,
 		downstreamWriteTimeout: time.Duration(cfg.Timeouts.DownstreamWriteSeconds) * time.Second,
-	}
+	}, nil
 }
 
 func (h *httpHandler) handle(ctx context.Context, client net.Conn) {
-	status := h.process(ctx, client)
+	status, retryAfter := h.process(ctx, client)
 	if status == "" || ctx.Err() != nil {
 		return
 	}
 	if err := client.SetWriteDeadline(time.Now().Add(h.downstreamWriteTimeout)); err != nil {
 		return
 	}
-	if _, err := io.WriteString(client, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
+	head := "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n"
+	if retryAfter > 0 {
+		head += "Retry-After: " + strconv.FormatInt(retryAfter, 10) + "\r\n"
+	}
+	if _, err := io.WriteString(client, head+"\r\n"); err != nil {
 		return
 	}
 
@@ -54,36 +75,49 @@ func (h *httpHandler) handle(ctx context.Context, client net.Conn) {
 	}
 }
 
-func (h *httpHandler) process(ctx context.Context, client net.Conn) string {
+func (h *httpHandler) process(ctx context.Context, client net.Conn) (status string, retryAfter int64) {
 	if err := client.SetReadDeadline(time.Now().Add(h.headerReadTimeout)); err != nil {
-		return ""
+		return "", 0
 	}
 	request, err := httpmsg.ReadRequest(bufio.NewReader(client))
 	if err != nil {
-		return clientErrorStatus(err)
+		return clientErrorStatus(err), 0
 	}
 	if err := httpmsg.ValidateConnectionOptions(request.Headers); err != nil {
-		return clientErrorStatus(err)
+		return clientErrorStatus(err), 0
 	}
 	if len(request.Headers.Values("Expect")) > 0 {
-		return "417 Expectation Failed"
+		return "417 Expectation Failed", 0
+	}
+
+	decision, err := h.limiter.Allow(client.RemoteAddr())
+	if err != nil {
+		return "500 Internal Server Error", 0
+	}
+	if !decision.Allowed {
+		return "429 Too Many Requests", decision.RetryAfterSeconds
 	}
 
 	group, err := h.routes.Match(request)
 	if errors.Is(err, router.ErrNoRoute) {
 		// Preserve malformed-body handling for requests with no route.
 		if err := client.SetReadDeadline(time.Now().Add(h.bodyReadTimeout)); err != nil {
-			return ""
+			return "", 0
 		}
 		if _, err := io.Copy(io.Discard, request.Body); err != nil {
-			return clientErrorStatus(err)
+			return clientErrorStatus(err), 0
 		}
-		return "404 Not Found"
+		return "404 Not Found", 0
 	}
-	if err != nil || len(group.Destinations) == 0 {
-		return badGateway
+	if err != nil {
+		return badGateway, 0
 	}
-	return h.forward(ctx, client, request, group.Destinations[0])
+
+	destination, err := h.balancer.Next(group.Name)
+	if err != nil {
+		return badGateway, 0
+	}
+	return h.forward(ctx, client, request, destination), 0
 }
 
 func clientErrorStatus(err error) string {

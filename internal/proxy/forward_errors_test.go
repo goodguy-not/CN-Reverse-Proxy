@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,9 +19,28 @@ func TestForwardUnavailableUpstreamWithoutFallback(t *testing.T) {
 	if err := unavailable.Close(); err != nil {
 		t.Fatal(err)
 	}
-	backup := startRawUpstream(t, func(net.Conn) error { return errors.New("failed request was retried") })
-	addr, _, _ := startTestReceiver(t, testHTTPHandler(destination, backup).handle, handleTCP)
+	var backupCalls atomic.Int32
+	backup := startRawUpstream(t, func(conn net.Conn) error {
+		backupCalls.Add(1)
+		if _, err := readUpstreamRequest(conn); err != nil {
+			return err
+		}
+		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		return err
+	})
+	cfg := testHTTPConfig(destination, backup)
+	cfg.RateLimit.MaxRequests = 2
+	handler := mustHTTPHandler(t, cfg, func() time.Time { return time.Unix(1000, 0) })
+	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
 	requireHTTPStatus(t, sendProxyRequest(t, addr, []byte(routedGET)), badGateway)
+	if got := backupCalls.Load(); got != 0 {
+		t.Errorf("live destination received %d calls during the failed turn", got)
+	}
+	requireProxyBody(t, readProxyResponse(t, sendProxyRequest(t, addr, []byte(routedGET)), "GET", 200).Body, []byte("ok"))
+	if got := backupCalls.Load(); got != 1 {
+		t.Errorf("live destination received %d calls, want only the next request", got)
+	}
+	requireRateLimited(t, sendProxyRequest(t, addr, []byte(routedGET)), "60")
 }
 
 func TestForwardRejectsInvalidUpstreamResponse(t *testing.T) {
@@ -41,7 +61,7 @@ func TestForwardRejectsInvalidUpstreamResponse(t *testing.T) {
 				_, err := io.WriteString(conn, tt.wire)
 				return err
 			})
-			addr, _, _ := startTestReceiver(t, testHTTPHandler(upstream).handle, handleTCP)
+			addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
 			requireHTTPStatus(t, sendProxyRequest(t, addr, []byte(routedGET)), badGateway)
 		})
 	}
@@ -56,7 +76,7 @@ func TestForwardUpstreamResponseTimeout(t *testing.T) {
 		_, err := io.Copy(io.Discard, conn)
 		return err
 	})
-	handler := testHTTPHandler(upstream)
+	handler := testHTTPHandler(t, upstream)
 	handler.upstreamIOTimeout = 150 * time.Millisecond
 	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
 	requireHTTPStatus(t, sendProxyRequest(t, addr, []byte(routedGET)), badGateway)
@@ -74,7 +94,7 @@ func TestForwardClientBodyTimeoutReturns408(t *testing.T) {
 		}
 		return nil
 	})
-	handler := testHTTPHandler(upstream)
+	handler := testHTTPHandler(t, upstream)
 	handler.bodyReadTimeout = 150 * time.Millisecond
 	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
 	client := sendProxyRequest(t, addr, []byte("POST /echo HTTP/1.1\r\nHost: alpha.test\r\nContent-Length: 5\r\n\r\nab"))
@@ -89,7 +109,7 @@ func TestForwardIncompleteUpstreamBodyClosesDownstream(t *testing.T) {
 		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
 		return err
 	})
-	addr, _, _ := startTestReceiver(t, testHTTPHandler(upstream).handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
 	response := readProxyResponse(t, sendProxyRequest(t, addr, []byte(routedGET)), "GET", 200)
 	body, err := io.ReadAll(response.Body)
 	if string(body) != "abc" || !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -109,7 +129,7 @@ func TestForwardShutdownClosesActiveUpstream(t *testing.T) {
 		upstreamClosed <- err
 		return nil
 	})
-	handler := testHTTPHandler(upstream)
+	handler := testHTTPHandler(t, upstream)
 	handler.upstreamIOTimeout = 30 * time.Second
 	addr, _, stop := startTestReceiver(t, handler.handle, handleTCP)
 	client := sendProxyRequest(t, addr, []byte(routedGET))
