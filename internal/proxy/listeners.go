@@ -6,10 +6,8 @@ import (
 	"log"
 	"net"
 	"sync"
-	"time"
 
 	"cn-reverse-proxy/internal/config"
-	"cn-reverse-proxy/internal/router"
 )
 
 type connectionHandler func(net.Conn)
@@ -23,14 +21,10 @@ func Run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
-	log.Printf("HTTP listening on %s (route lookup, forwarding pending)", httpListener.Addr())
+	log.Printf("HTTP listening on %s", httpListener.Addr())
 	log.Printf("TCP/SSH listening on %s (close-only placeholder)", tcpListener.Addr())
 
-	timeout := time.Duration(cfg.Timeouts.HeaderReadSeconds) * time.Second
-	routes := router.New(cfg)
-	return serveListeners(ctx, httpListener, tcpListener, func(conn net.Conn) {
-		handleHTTP(conn, timeout, routes)
-	}, handleTCP)
+	return serveListeners(ctx, httpListener, tcpListener, newHTTPHandler(cfg).handle, handleTCP)
 }
 
 func openListeners(listen func(string, string) (net.Listener, error), httpAddr, tcpAddr string) (net.Listener, net.Listener, error) {
@@ -47,10 +41,14 @@ func openListeners(listen func(string, string) (net.Listener, error), httpAddr, 
 	return httpListener, tcpListener, nil
 }
 
-func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener, httpHandler, tcpHandler connectionHandler) error {
+func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	received := &connections{active: make(map[net.Conn]struct{})}
 	results := make(chan error, 2)
-	go received.accept(httpListener, "HTTP", httpHandler, results)
+	go received.accept(httpListener, "HTTP", func(conn net.Conn) {
+		httpHandler(ctx, conn)
+	}, results)
 	go received.accept(tcpListener, "TCP/SSH", tcpHandler, results)
 
 	var err error
@@ -60,6 +58,8 @@ func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener,
 	case err = <-results:
 		remaining--
 	}
+
+	cancel() // Interrupt upstream dials and close upstream sockets before waiting.
 
 	// Stop both accept loops before closing connections. After the loops exit,
 	// no more connections can be registered or added to the wait group.

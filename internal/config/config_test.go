@@ -52,7 +52,13 @@ func TestLoadValidConfig(t *testing.T) {
 		LoadBalancingPolicy: "round_robin",
 		RateLimit:           RateLimit{MaxRequests: 100, WindowSeconds: 60},
 		SSHUpstream:         "ssh-server:22",
-		Timeouts:            Timeouts{HeaderReadSeconds: 5, UpstreamConnectSeconds: 3},
+		Timeouts: Timeouts{
+			HeaderReadSeconds:      5,
+			BodyReadSeconds:        30,
+			UpstreamConnectSeconds: 3,
+			UpstreamIOSeconds:      30,
+			DownstreamWriteSeconds: 30,
+		},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %#v, want %#v", cfg, want)
@@ -64,7 +70,7 @@ func TestLoadConfigOverrides(t *testing.T) {
   "http_listen_addr": "127.0.0.1:8081",
   "tcp_listen_addr": "[::1]:2223",
   "rate_limit": {"max_requests": 3},
-  "timeouts": {"header_read_seconds": 2, "upstream_connect_seconds": 1}
+  "timeouts": {"header_read_seconds": 2, "upstream_connect_seconds": 1, "upstream_io_seconds": 7}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -75,8 +81,15 @@ func TestLoadConfigOverrides(t *testing.T) {
 	if want := (RateLimit{MaxRequests: 3, WindowSeconds: 60}); cfg.RateLimit != want {
 		t.Errorf("rate_limit = %+v, want %+v", cfg.RateLimit, want)
 	}
-	if want := (Timeouts{HeaderReadSeconds: 2, UpstreamConnectSeconds: 1}); cfg.Timeouts != want {
-		t.Errorf("timeouts = %+v, want %+v", cfg.Timeouts, want)
+	wantTimeouts := Timeouts{
+		HeaderReadSeconds:      2,
+		BodyReadSeconds:        30,
+		UpstreamConnectSeconds: 1,
+		UpstreamIOSeconds:      7,
+		DownstreamWriteSeconds: 30,
+	}
+	if cfg.Timeouts != wantTimeouts {
+		t.Errorf("timeouts = %+v, want %+v", cfg.Timeouts, wantTimeouts)
 	}
 }
 
@@ -160,6 +173,21 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 			name: "overflowing upstream timeout",
 			data: withSettings(`"timeouts": {"upstream_connect_seconds": 9223372037}`),
 			want: "timeouts.upstream_connect_seconds",
+		},
+		{
+			name: "invalid body-read timeout",
+			data: withSettings(`"timeouts": {"body_read_seconds": 0}`),
+			want: "timeouts.body_read_seconds",
+		},
+		{
+			name: "invalid upstream I/O timeout",
+			data: withSettings(`"timeouts": {"upstream_io_seconds": -1}`),
+			want: "timeouts.upstream_io_seconds",
+		},
+		{
+			name: "overflowing downstream write timeout",
+			data: withSettings(`"timeouts": {"downstream_write_seconds": 9223372037}`),
+			want: "timeouts.downstream_write_seconds",
 		},
 		{
 			name: "empty route host",

@@ -32,7 +32,10 @@ type RateLimit struct {
 
 type Timeouts struct {
 	HeaderReadSeconds      int64 `json:"header_read_seconds"`
+	BodyReadSeconds        int64 `json:"body_read_seconds"`
 	UpstreamConnectSeconds int64 `json:"upstream_connect_seconds"`
+	UpstreamIOSeconds      int64 `json:"upstream_io_seconds"`
+	DownstreamWriteSeconds int64 `json:"downstream_write_seconds"`
 }
 
 func Load(path string) (Config, error) {
@@ -47,7 +50,13 @@ func Load(path string) (Config, error) {
 		TCPListenAddr:       ":2222",
 		LoadBalancingPolicy: "round_robin",
 		RateLimit:           RateLimit{MaxRequests: 100, WindowSeconds: 60},
-		Timeouts:            Timeouts{HeaderReadSeconds: 5, UpstreamConnectSeconds: 3},
+		Timeouts: Timeouts{
+			HeaderReadSeconds:      5,
+			BodyReadSeconds:        30,
+			UpstreamConnectSeconds: 3,
+			UpstreamIOSeconds:      30,
+			DownstreamWriteSeconds: 30,
+		},
 	}
 	decoder := json.NewDecoder(file)
 	decoder.DisallowUnknownFields()

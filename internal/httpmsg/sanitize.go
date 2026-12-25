@@ -5,9 +5,13 @@ import (
 	"strings"
 )
 
-// sanitizeHeaders keeps end-to-end fields in their original order. Framing
-// fields are added separately from the parsed body metadata.
-func sanitizeHeaders(in Headers, request bool) (Headers, error) {
+// ValidateConnectionOptions checks the Connection options without changing the headers.
+func ValidateConnectionOptions(in Headers) error {
+	_, err := connectionOptions(in)
+	return err
+}
+
+func connectionOptions(in Headers) (map[string]struct{}, error) {
 	nominated := make(map[string]struct{})
 	for _, value := range in.Values("Connection") {
 		for _, option := range strings.Split(value, ",") {
@@ -22,6 +26,15 @@ func sanitizeHeaders(in Headers, request bool) (Headers, error) {
 		}
 	}
 
+	return nominated, nil
+}
+
+// sanitizeHeaders keeps end-to-end fields in order. The encoder adds framing separately.
+func sanitizeHeaders(in Headers, request bool) (Headers, error) {
+	nominated, err := connectionOptions(in)
+	if err != nil {
+		return nil, err
+	}
 	out := make(Headers, 0, len(in))
 	for _, field := range in {
 		if !isToken(field.Name) || !validFieldValue(field.Value) {

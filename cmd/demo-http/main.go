@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"html/template"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -52,12 +54,15 @@ func main() {
 func registerFrontend(mux *http.ServeMux, name, healthURL string) {
 	client := &http.Client{Timeout: 3 * time.Second}
 
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	page := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := frontendPage.Execute(w, name); err != nil {
 			log.Printf("write frontend page: %v", err)
 		}
-	})
+	}
+	mux.HandleFunc("GET /{$}", page)
+	mux.HandleFunc("GET /balanced", page)
+	mux.HandleFunc("GET /inspect", inspect)
 
 	mux.HandleFunc("GET /backend/health", func(w http.ResponseWriter, r *http.Request) {
 		request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, healthURL, nil)
@@ -85,6 +90,31 @@ func registerFrontend(mux *http.ServeMux, name, healthURL string) {
 			log.Printf("write backend health response: %v", err)
 		}
 	})
+}
+
+func inspect(w http.ResponseWriter, r *http.Request) {
+	connection := "X-Test"
+	if r.Close {
+		// Keep the nomination when the HTTP server closes after this response.
+		connection += ", close"
+	}
+	w.Header().Set("Connection", connection)
+	w.Header().Set("X-Test", "response")
+	w.Header().Set("X-End-To-End", "preserved")
+	w.Header().Set("Content-Type", "application/json")
+
+	fields := map[string]string{
+		"host":              r.Host,
+		"connection":        r.Header.Get("Connection"),
+		"x_test":            r.Header.Get("X-Test"),
+		"x_forwarded_for":   r.Header.Get("X-Forwarded-For"),
+		"x_forwarded_host":  r.Header.Get("X-Forwarded-Host"),
+		"x_forwarded_proto": r.Header.Get("X-Forwarded-Proto"),
+		"via":               strings.Join(r.Header.Values("Via"), ", "),
+	}
+	if err := json.NewEncoder(w).Encode(fields); err != nil {
+		log.Print("write demo inspection response failed")
+	}
 }
 
 func health(w http.ResponseWriter, r *http.Request) {

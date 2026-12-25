@@ -3,8 +3,8 @@
 Computer Networks Course Project - Phase 1
 
 A socket-based reverse proxy written in Go for a Docker Compose lab. Phase 1
-includes HTTP parsing, routing, and encoding. Forwarding, load balancing,
-rate limiting, TCP/SSH tunneling, and request logging are planned.
+includes HTTP parsing, routing, request forwarding, and response relay.
+Load balancing, rate limiting, TCP/SSH tunneling, and request logging are planned.
 
 ## Status
 
@@ -35,14 +35,19 @@ rate limiting, TCP/SSH tunneling, and request logging are planned.
 
 ### Milestone 4
 
-- The receiver uses the configured routes and returns `501 Not Implemented`
-  for a match or `404 Not Found` when no route applies.
+- The router matches requests against the configured host, path, and method.
 - Request and response encoders rewrite headers and stream framed bodies to a
   caller-provided writer.
 
+### Milestone 5
+
+- The proxy opens a raw TCP connection to the first destination in the matched
+  group and streams the request and final response.
+- Both frontends serve their own page at `/balanced` and expose `GET /inspect`
+  for the lab header-rewriting demonstration.
+
 ### Planned for later milestones
 
-- Upstream connections, request forwarding, and response relay
 - Round-robin load balancing, fixed-window rate limiting, and request logging
 - TCP forwarding and SSH tunneling
 
@@ -53,8 +58,8 @@ rate limiting, TCP/SSH tunneling, and request logging are planned.
 | `proxy` | Raw TCP listeners for HTTP and SSH traffic | `proxy:8080`, `proxy:2222` |
 | `client1` | Alpine test client with curl and OpenSSH | `client1` |
 | `client2` | Alpine test client with curl and OpenSSH | `client2` |
-| `frontend1` | HTML page titled Frontend 1 and `GET /backend/health` | `frontend1:3000` |
-| `frontend2` | HTML page titled Frontend 2 and `GET /backend/health` | `frontend2:3000` |
+| `frontend1` | Frontend 1 HTML, `GET /backend/health`, and `GET /inspect` | `frontend1:3000` |
+| `frontend2` | Frontend 2 HTML, `GET /backend/health`, and `GET /inspect` | `frontend2:3000` |
 | `backend` | `GET /health` and `POST /echo` | `backend:3000` |
 | `ssh-server` | OpenSSH server with a lab account | `ssh-server:22` |
 
@@ -68,8 +73,11 @@ flowchart LR
         client1["client1"] -->|"HTTP and TCP checks"| proxy["proxy:8080 and :2222<br/>alpha.test · beta.test"]
         client2["client2"] -->|"HTTP and TCP checks"| proxy
         client2 -->|"Direct lab login"| ssh["ssh-server:22"]
-        frontend1["frontend1:3000"] -->|"GET /health"| backend["backend:3000"]
-        frontend2["frontend2:3000"] -->|"GET /health"| backend
+        proxy <-->|"alpha.test and first balanced destination"| frontend1["frontend1:3000"]
+        proxy <-->|"beta.test"| frontend2["frontend2:3000"]
+        proxy <-->|"alpha.test /health and /echo"| backend["backend:3000"]
+        frontend1 -->|"GET /health"| backend
+        frontend2 -->|"GET /health"| backend
     end
 ```
 
@@ -81,7 +89,7 @@ cmd/demo-http/      Shared frontend and backend entry point
 internal/config/    Configuration schema, validation, and unit tests
 internal/httpmsg/   HTTP/1.1 parser, encoders, streaming framing, and unit tests
 internal/router/    Host, method, and path matching for configured groups
-internal/proxy/     TCP receiver, temporary handlers, and unit tests
+internal/proxy/     TCP receiver, HTTP forwarder, relay, and raw socket tests
 config/proxy.json   Lab configuration
 docker/             Proxy, demo HTTP, client, and SSH server Dockerfiles
 docker-compose.yml  Seven-service topology
@@ -107,8 +115,11 @@ a listener port in the lab, update the corresponding container port mapping.
 | `rate_limit.max_requests` | Planned fixed-window request cap per client IP | Defaults to `100` |
 | `rate_limit.window_seconds` | Planned fixed-window length in seconds | Defaults to `60` |
 | `ssh_upstream` | Required SSH destination | `ssh-server:22` in the lab |
-| `timeouts.header_read_seconds` | HTTP header-read timeout in seconds. Also used for the receiver's body-read deadline. | Defaults to `5` |
-| `timeouts.upstream_connect_seconds` | Planned upstream connection timeout in seconds | Defaults to `3` |
+| `timeouts.header_read_seconds` | Downstream request-header read budget | Defaults to `5` |
+| `timeouts.body_read_seconds` | Downstream request-body read budget | Defaults to `30` |
+| `timeouts.upstream_connect_seconds` | Upstream DNS and TCP connection budget | Defaults to `3` |
+| `timeouts.upstream_io_seconds` | Budget for each upstream I/O phase | Defaults to `30` |
+| `timeouts.downstream_write_seconds` | Downstream response write budget | Defaults to `30` |
 
 Listener addresses may omit the host to bind to all interfaces. Upstream
 addresses require a hostname or IP address and a port. Use brackets around
@@ -120,7 +131,8 @@ prepare the final rate-limit demonstration, set `rate_limit.max_requests` to
 ### Lab routes
 
 The router loads these rules from JSON. A match returns the configured upstream
-group and its destinations. Selecting a destination is part of forwarding.
+group and its destinations. The forwarder uses only the first destination,
+so `alpha.test/balanced` currently goes to Frontend 1.
 
 | Host | Path prefix | Methods | Upstream group | Destinations |
 | --- | --- | --- | --- | --- |
@@ -153,9 +165,44 @@ connections and closes each connection when its handler returns.
 
 Ctrl+C or SIGTERM cancels the startup context. The receiver closes both
 listeners, waits for the accept loops to exit, then closes the active sockets
-so blocked handlers can return. It waits for the connection goroutines before
-exiting. An unexpected accept error triggers the same cleanup and is returned
-to the entry point.
+so blocked handlers can return. Established upstream sockets also close on
+cancellation. The receiver waits for handlers before exiting. An unexpected
+accept error triggers the same cleanup and is returned to the entry point.
+
+## HTTP forwarding and response relay
+
+1. The receiver parses one client request head and validates its framing and
+   connection options. Requests with `Expect` receive `417`.
+2. The router selects a configured group. The forwarder dials only the first
+   destination in that group using `net.Dialer.DialContext`.
+3. The request encoder writes the rewritten head and streams the request body
+   directly from the client to the upstream socket. The proxy uses bounded
+   buffers for transfer, and the request body has a single reader.
+4. The response parser uses the original request method to interpret upstream
+   framing. It skips up to eight informational responses. A protocol switch
+   (`101`) or a ninth informational response produces `502`.
+5. The response encoder relays the final status, end-to-end headers, and body.
+   It writes bodyless responses without reading a body. Close-delimited
+   responses end when the upstream closes and the proxy closes downstream.
+
+Each exchange uses one client connection and one new upstream TCP connection
+with `Connection: close`. Shutdown cancels active dials and closes established
+upstream connections as well as clients. Request encoding finishes before the
+proxy reads the upstream response. Automatic retries and connection reuse are
+outside this milestone.
+
+Header parsing and client body reading get separate deadlines. Connecting to
+the upstream uses the dial timeout. Writing the request, reading the final
+response head, and streaming the response body each get a fresh upstream I/O
+deadline. The downstream write deadline starts when relay begins. These
+deadlines apply to complete phases.
+
+An unmatched route returns `404` after the proxy checks its framed request
+body. Malformed or incomplete client requests receive `400` when possible,
+and a client read timeout receives `408`. Upstream DNS, dial, write, and
+response errors before downstream output produce `502 Bad Gateway`.
+After a downstream write has begun, a failed response stream closes the client
+socket and logs a short diagnostic without request or header data.
 
 ## Raw HTTP/1.1 parser
 
@@ -201,9 +248,8 @@ The receiver closes each HTTP connection after one response. It uses
 deadline of the same duration. It returns `400` for malformed messages,
 `408` for read timeouts, `414` for excessive start lines, `431` for excessive
 headers or trailers, `417` for `Expect` fields including `100-continue`,
-`501` for unsupported features or a matching route, `404` when no route matches,
-and `505` for unsupported HTTP versions. The response parser is exercised by unit tests
-while upstream forwarding is pending.
+`501` for unsupported HTTP features, `404` when no route matches, and `505` for
+unsupported HTTP versions.
 
 ### Raw request examples
 
@@ -301,123 +347,89 @@ field. The caller owns the connection and closes it after a final response
 or an encoding error. Bodyless responses never read the body reader.
 [RFC 9112 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-The encoders are ready for a future forwarder. The receiver currently uses the
-router to decide between the temporary `501` and `404` responses.
+## Verify Milestone 5
 
-## Verify Milestone 4
-
-Run the unit tests from the repository root in PowerShell. The encoder tests
-parse messages back from in-memory writers. Receiver tests use ephemeral
-loopback ports.
+Run from the repository root in PowerShell. Tests use in-memory streams and
+ephemeral loopback listeners. Initial Alpine image builds need access to the
+Alpine package repositories.
 
 ```powershell
 go test ./...
-```
-
-With the lab services running, rebuild only the proxy and verify routing.
-
-```powershell
 docker compose config
-docker compose up -d --build --no-deps proxy
-curl.exe -i -H "Host: ALPHA.TEST:18080" "http://127.0.0.1:18080/health?check=true"
-docker compose exec client2 curl -i http://beta.test:8080/
-curl.exe -i -H "Host: unknown.test" http://127.0.0.1:18080/
-```
-
-Expect `501` for the two configured hosts and `404` for the unknown host.
-The unit tests verify the matched groups, including both destinations for
-`/balanced`.
-
-## Verify Milestone 3
-
-Run the parser and receiver tests from the repository root in PowerShell.
-They use in-memory streams and ephemeral loopback ports.
-
-```powershell
-go test ./...
-```
-
-With the lab services running, rebuild only the proxy and check the response
-statuses.
-
-```powershell
-docker compose config
-docker compose up -d --build --no-deps proxy
-curl.exe -i -H "Host: alpha.test" "http://127.0.0.1:18080/files/a%2Fb?sort=asc"
-curl.exe -i -H "Host: alpha.test" --data-binary "hello" http://127.0.0.1:18080/echo
-curl.exe -i -H "Host:" http://127.0.0.1:18080/
-curl.exe -i -H "Expect: 100-continue" --data-binary "hello" http://127.0.0.1:18080/echo
-```
-
-Expect `501` from the valid GET and POST, `400` from the request without
-Host, and `417` from the request with `Expect: 100-continue`.
-
-## Verify Milestone 2
-
-Run the standard-library unit tests from the repository root in PowerShell.
-They use temporary configuration files and ephemeral loopback ports.
-
-```powershell
-go test ./...
-```
-
-If the Milestone 1 services are running, rebuild and start just the proxy.
-Check its HTTP placeholder, TCP port, and response to a Docker stop signal.
-
-```powershell
-docker compose config
-docker compose up -d --build --no-deps proxy
+docker compose up -d --build
 docker compose ps
-curl.exe -i -H "Host: alpha.test" http://127.0.0.1:18080/
-docker compose exec client2 curl -i http://beta.test:8080/
+curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/
+curl.exe -fsS -H "Host: beta.test" http://127.0.0.1:18080/
+curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/balanced
+curl.exe -fsS -H "Host: alpha.test" http://127.0.0.1:18080/health
+```
+
+The two root requests should show different frontends. The balanced URL should
+show Frontend 1 every time, and the health check should print `ok`.
+
+### Verify binary echo
+
+Open a client container shell with `docker compose exec client1 sh` and run
+the following. A successful `cmp` prints nothing.
+
+```sh
+printf 'first line\r\n\000second line\377\n' > /tmp/echo.in
+curl -fsS --data-binary @/tmp/echo.in http://alpha.test:8080/echo -o /tmp/echo.out && cmp /tmp/echo.in /tmp/echo.out
+exit
+```
+
+### Verify header rewriting with `GET /inspect`
+
+Both demo frontends return a JSON object with `host`, `connection`, `x_test`,
+`x_forwarded_for`, `x_forwarded_host`, `x_forwarded_proto`, and `via`. This is
+a local lab endpoint and reports only those fields.
+
+```powershell
+docker compose exec client1 curl -sS -i http://frontend1:3000/inspect
+docker compose exec client1 curl -sS -i -H "Connection: X-Test" -H "X-Test: request" -H "X-Forwarded-For: 192.0.2.1" http://alpha.test:8080/inspect
+```
+
+The direct response contains `Connection: X-Test`, `X-Test: response`, and
+`X-End-To-End: preserved`. When the proxy sends `Connection: close`, the demo
+adds `close` to its response's nomination so Go's HTTP server preserves it
+on the wire. The proxied response retains `X-End-To-End: preserved` and omits
+`X-Test`. Its JSON should contain `host: frontend1:3000`, `connection: close`,
+an empty `x_test`, the client's Docker IP in `x_forwarded_for`,
+`x_forwarded_host: alpha.test:8080`, `x_forwarded_proto: http`, and a proxy
+entry in `via`.
+
+### Verify error responses
+
+```powershell
+curl.exe -i -H "Host: unknown.test" http://127.0.0.1:18080/
+curl.exe -i -H "Host:" http://127.0.0.1:18080/
+curl.exe -i -H "Host: alpha.test" -H "Expect: 100-continue" --data-binary "hello" http://127.0.0.1:18080/echo
+docker compose stop backend
+curl.exe -i -H "Host: alpha.test" http://127.0.0.1:18080/health
+docker compose start backend
+```
+
+Expect `404`, `400`, `417`, and `502` in order. The last command restores the
+backend.
+
+### Verify the TCP listener and shutdown
+
+```powershell
+docker compose exec client1 curl -fsS http://frontend1:3000/backend/health
+docker compose exec client2 curl -fsS http://frontend2:3000/backend/health
 Test-NetConnection -ComputerName 127.0.0.1 -Port 12222
 docker compose stop proxy
 docker compose ps -a proxy
 docker compose start proxy
 ```
 
-Both HTTP requests should return `501 Not Implemented`. The TCP probe should
-connect, and a stopped proxy should show exit code 0 after receiving SIGTERM.
+The frontend health checks should print `ok`, the TCP probe should connect,
+and the stopped proxy should show exit code 0 after receiving SIGTERM.
 
-## Verify Milestone 1
-
-Run these commands from the repository root in PowerShell. Building the Alpine
-client and SSH images requires access to the Alpine package repositories.
-
-```powershell
-go build ./...
-docker compose config
-docker compose up --build -d
-docker compose ps
-```
-
-Both alias checks should return `501 Not Implemented`. The frontend checks should
-show distinct headings, and the health checks should print `ok`.
-
-```powershell
-docker compose exec client1 curl -i http://alpha.test:8080/
-docker compose exec client2 curl -i http://beta.test:8080/
-docker compose exec client1 curl -fsS http://frontend1:3000/
-docker compose exec client2 curl -fsS http://frontend2:3000/
-docker compose exec client1 curl -fsS http://frontend1:3000/backend/health
-docker compose exec client2 curl -fsS http://frontend2:3000/backend/health
-docker compose exec client1 curl -fsS http://backend:3000/health
-```
-
-To check the echo response byte for byte, open a client shell with
-`docker compose exec client1 sh`, then run the following in that shell.
-`cmp` exits successfully without output when the files match.
-
-```sh
-printf 'first line\r\n\000second line\377\n' > /tmp/echo.in
-curl -fsS --data-binary @/tmp/echo.in http://backend:3000/echo -o /tmp/echo.out && cmp /tmp/echo.in /tmp/echo.out
-exit
-```
-
-For the direct SSH check, the lab username is `labuser` and the lab-only
-password is `reverse-proxy-lab`. Accept the host key on the first connection.
-The direct check should print `labuser`. The connection to port `2222` should
-close during SSH handshake while TCP forwarding is pending.
+For direct SSH, the lab username is `labuser` and the lab-only password is
+`reverse-proxy-lab`. Accept the host key on the first direct connection. The
+first command should print `labuser`. Port `2222` closes the connection while
+TCP forwarding is pending.
 
 ```powershell
 docker compose exec client2 ssh labuser@ssh-server id -un

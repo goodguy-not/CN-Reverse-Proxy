@@ -57,6 +57,9 @@
   "ssh_upstream": "ssh-server:22",
   "timeouts": {
     "header_read_seconds": 5,
-    "upstream_connect_seconds": 3
+    "body_read_seconds": 30,
+    "upstream_connect_seconds": 3,
+    "upstream_io_seconds": 30,
+    "downstream_write_seconds": 30
   }
 }

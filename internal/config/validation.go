@@ -46,6 +46,16 @@ func (cfg Config) validate() error {
 		return err
 	}
 
+	if err := validateSeconds("timeouts.body_read_seconds", cfg.Timeouts.BodyReadSeconds); err != nil {
+		return err
+	}
+	if err := validateSeconds("timeouts.upstream_io_seconds", cfg.Timeouts.UpstreamIOSeconds); err != nil {
+		return err
+	}
+	if err := validateSeconds("timeouts.downstream_write_seconds", cfg.Timeouts.DownstreamWriteSeconds); err != nil {
+		return err
+	}
+
 	if err := validateUpstreamGroups(cfg.UpstreamGroups); err != nil {
 		return err
 	}
