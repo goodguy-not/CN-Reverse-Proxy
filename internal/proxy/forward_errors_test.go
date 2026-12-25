@@ -15,10 +15,8 @@ func TestForwardUnavailableUpstreamWithoutFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer unavailable.Close()
 	destination := unavailable.Addr().String()
-	if err := unavailable.Close(); err != nil {
-		t.Fatal(err)
-	}
 	var backupCalls atomic.Int32
 	backup := startRawUpstream(t, func(conn net.Conn) error {
 		backupCalls.Add(1)
@@ -32,6 +30,10 @@ func TestForwardUnavailableUpstreamWithoutFallback(t *testing.T) {
 	cfg.RateLimit.MaxRequests = 2
 	handler := mustHTTPHandler(t, cfg, func() time.Time { return time.Unix(1000, 0) })
 	addr, _, _ := startTestReceiver(t, handler.handle, ignoreTestConnection)
+	// Release the reserved port only after the other listeners have bound.
+	if err := unavailable.Close(); err != nil {
+		t.Fatal(err)
+	}
 	requireHTTPStatus(t, sendProxyRequest(t, addr, []byte(routedGET)), badGateway)
 	if got := backupCalls.Load(); got != 0 {
 		t.Errorf("live destination received %d calls during the failed turn", got)
