@@ -1,17 +1,60 @@
 # Final verification
 
-Milestone 9 records a static source review and prepares the final lab run.
-The original university specification PDF was absent from the workspace. The
-13 review items below are provisional groupings from the project brief. Official
-wording, point values, and any additional requirements remain unverified.
+Milestone 9 records the final source review and lab verification. The original
+university Phase 1 specification was subsequently supplied and compared against
+the source archive for commit `dc975be`. The rubric has 13 criteria totaling
+300 points. The verification results below are observed results, not assigned grades.
 
-- **Static review** The source and configuration were inspected for the behavior listed below.
-- **Historical verification** The project owner reports earlier passing Windows and Go 1.24 Alpine tests and runtime checks through Milestone 8.
-- **Final verification** The project owner reports that the Milestone 9 automated checklist and manual scenario 1 succeeded. Runtime verification of the new script is pending.
+- **Static review:** The source and configuration cover the 13 official criteria.
+- **Automated checks:** The owner's final Windows and Go 1.24 Alpine tests passed.
+  All 81 top-level Go test functions in 19 files match PASS entries in the
+  supplied output; no FAIL or SKIP entries were observed. Build, vet, Compose
+  validation, and the proxy dependency check (no `net/http`) passed.
+- **Runtime verification:** On 2026-12-25 UTC (2026-12-26 Tehran), the owner ran
+  `scripts/verify.ps1 -Mode Verify -Transcript`: **9 PASS, 0 FAIL, 0 NOT RUN;
+  Overall PASS**. Transcript: `verification-20261226-000918-1f89aaa0.txt`
+  (local ignored logs directory). Final cleanup restored HTTP :8080,
+  TCP :2222, quota 100/60s and all seven running services.
 
-## Provisional requirements traceability
+## Official rubric traceability
 
-| Review item | Implementation found by static inspection | Automated coverage to run | Runtime evidence and limits |
+| Criterion | Points | Main implementation | Observed scenario |
+| --- | ---: | --- | --- |
+| Topology | 5 | `docker-compose.yml`, network `lab`, seven services | 1 |
+| Docker | 10 | `docker/*.Dockerfile`, Go 1.24 builds | 1 |
+| Routing | 5 | `internal/router/router.go` | 2 |
+| Configuration | 10 | `config/proxy.json`, `internal/config/` | 1, 6 |
+| Receiver | 30 | `internal/proxy/listeners.go` | 1, 7 |
+| Parser | 40 | `internal/httpmsg/request.go`, `response.go`, framing files | 3 |
+| Encoder | 30 | `internal/httpmsg/encode.go`, `sanitize.go` | 3, 4 |
+| Load Balancer | 20 | `internal/loadbalancer/round_robin.go` | 5 |
+| Rate Limiter | 20 | `internal/ratelimit/fixed_window.go` | 6 |
+| Forwarder | 30 | `internal/proxy/forward.go` | 3, 8 |
+| Response Relay | 50 | `internal/proxy/forward.go`, response encoder | 3, 8 |
+| SSH | 40 | `internal/proxy/tcp_forward.go` | 7 |
+| Logger | 10 | `internal/logger/logger.go`, `internal/proxy/http_trace.go` | 9 |
+| **Total** | **300** | | |
+
+## Final runtime results
+
+| Scenario | Result | Duration (s) |
+| --- | --- | ---: |
+| 1. Configuration and port rebinding | PASS | 4.4 |
+| 2. Domain, path, and method routing | PASS | 2.0 |
+| 3. Binary HTTP forwarding | PASS | 0.3 |
+| 4. HTTP header filtering | PASS | 1.0 |
+| 5. Round-robin balancing | PASS | 2.3 |
+| 6. Fixed-window rate limiting | PASS | 63.2 |
+| 7. SSH with concurrent HTTP | PASS | 1.1 |
+| 8. Upstream failure isolation | PASS | 4.8 |
+| 9. Log correlation and persistence | PASS | 1.9 |
+
+The nine scenario durations sum to 81.0 seconds; this is demonstration time,
+not a performance benchmark. Scenario 6 deliberately waits for the real window.
+
+## Supplemental implementation traceability
+
+| Review item | Implementation found by static inspection | Automated coverage | Runtime evidence and limits |
 | --- | --- | --- | --- |
 | 1. Build and topology | [Compose](../docker-compose.yml), [Dockerfiles](../docker/), and [go.mod](../go.mod) define seven services on the `lab` bridge. Only the proxy publishes loopback ports. Its aliases, read-only config, and writable log mount are present. Both Go image builds use Go 1.24 Alpine. | Build, vet, Alpine test suite, and Compose validation below. | Scenario 1 checks startup, Docker DNS, host access, rebinding, and image reuse. Base images and the Alpine package registry are prerequisites on a fresh machine. |
 | 2. Startup configuration | [main.go](../cmd/proxy/main.go), [config.Load](../internal/config/config.go), [validation](../internal/config/validation.go), and [proxy.json](../config/proxy.json) apply defaults and validate settings before startup. Listeners, groups, routes, policy, quota, timeouts, SSH target, and log file are configurable. | `TestLoadValidConfig`, `TestLoadConfigOverrides`, `TestLoadLoggingFilePath`, `TestLoadRejectsInvalidConfig`, `TestLoadRouteAmbiguity`. | Scenarios 1 and 6 exercise the mounted config. The shipped quota remains 100 requests per 60 seconds. Round Robin is the sole supported policy. |
@@ -25,7 +68,7 @@ wording, point values, and any additional requirements remain unverified.
 | 10. Fixed-window admission | [Limiter.Allow](../internal/ratelimit/fixed_window.go) uses the normalized TCP peer IP with one shared quota across routes. It resets counts on the anchored window and rounds Retry-After up. [handlers.go](../internal/proxy/handlers.go) returns 429 before selection. | `TestFixedWindowConcurrentQuota`, `TestFixedWindowPeerIPNormalization`, `TestFixedWindowQuotaAndRetryAfter`, `TestReceiverQuotaUsesTheTCPPeerAndSharesAcrossRoutes`, `TestReceiverQuotaRejectsBeforeDialOrRotationAndResets`. | Scenario 6 covers two Docker peers and reset. The two-peer Go fixture may skip if the OS has neither a second IPv4 loopback address nor IPv6 loopback. |
 | 11. Raw TCP and SSH | [tcp_forward.go](../internal/proxy/tcp_forward.go) dials the configured endpoint, copies in both directions, propagates half-closes, and closes sockets on cancellation. HTTP parsing and admission run on the other listener. | `TestTCPForwarderPreservesBinaryInBothDirections`, both half-close tests, `TestTCPForwarderUnavailableUpstreamClosesSilently`, `TestTCPForwarderShutdownClosesBothEndpoints`, `TestReceiverForwardsHTTPWhileTCPIsActive`. | Scenario 7 exercises OpenSSH and concurrent HTTP. |
 | 12. Persistent logging and correlation | [logger.go](../internal/logger/logger.go), [http_trace.go](../internal/proxy/http_trace.go), and [tcp_forward.go](../internal/proxy/tcp_forward.go) produce append-only UTC JSON Lines with random IDs, outcomes, and TCP counts. [listeners.go](../internal/proxy/listeners.go) closes the file after handlers exit. [.gitignore](../.gitignore) and [.dockerignore](../.dockerignore) exclude runtime logs. | `TestConcurrentLoggingAndIdentifierGeneration`, `TestOpenAppendsAcrossReinitialization`, `TestHTTPLogCorrelatesLocalErrorOutcomes`, `TestHTTPLogIncompleteResponseKeepsCommittedStatusAndFailedOutcome`, `TestTCPLogLifecycleAndByteCounts`, `TestRunFlushesConnectionCompletionBeforeClosingLog`. | Scenario 9 checks the actual bind mount, log ordering, statuses, and persistence. Log retention is manual. Confirm the Git index has no runtime logs using the checklist below. |
-| 13. Delivery and reproducibility | The [README](../README.md) records architecture, configuration, commands, credentials, and limits. This runbook separates review from runtime evidence and provides nine demonstrations. | Run the complete suite and toolchain checks below. | Record results for all nine scenarios and compare this checklist against the original PDF when available. |
+| 13. Delivery and reproducibility | The [README](../README.md) records architecture, configuration, commands, credentials, and limits. This runbook separates review from runtime evidence and provides nine demonstrations. | Complete suite and toolchain checks passed in the owner-supplied output. | All nine scenarios passed in the saved transcript; official rubric comparison is provided above. |
 
 **Framing review.** For the supported path, the parser rejects conflicting lengths
 and combined length and transfer-coding headers. It bounds header reads, enforces
@@ -33,7 +76,7 @@ one Host, and validates chunk boundaries. Outbound messages get framing from the
 parsed body model instead of copying incoming framing fields. The receiver
 handles one request per client connection and dials a separate upstream connection
 for that request. These are source findings for the lab topology. Final socket
-and Docker behavior still needs verification.
+and Docker behavior was verified in the nine automated runtime scenarios.
 
 **Review correction.** [The unavailable-upstream fixture](../internal/proxy/forward_errors_test.go)
 now reserves its ephemeral port until the backup and proxy listeners have bound.
@@ -109,7 +152,7 @@ the printed backup path. If Frontend 1 was stopped, run
 `docker compose start frontend1`. A completed run checks HTTP port 8080, SSH
 port 2222, the 100-request quota per 60 seconds, and all seven running services.
 
-**Script runtime result** Pending owner execution.
+**Script runtime result** Overall PASS: 9 PASS, 0 FAIL, 0 NOT RUN in the observed final run.
 
 ## Manual runbook setup
 
@@ -243,7 +286,7 @@ proxy `404`. A different result is a FAIL.
 
 **Cleanup** No configuration or service changes.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 3. Binary POST and exact body comparison
 
@@ -283,7 +326,7 @@ bytes is a FAIL.
 
 **Cleanup** The shell trap removes the three temporary files on exit.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 4. Hop-by-hop filtering and forwarded metadata
 
@@ -311,7 +354,7 @@ value is a FAIL.
 
 **Cleanup** No configuration or service changes.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 5. Round-robin rotation
 
@@ -334,7 +377,7 @@ that order. Any missing or out-of-order heading is a FAIL.
 **Cleanup** Recreation resets the in-memory counters and leaves the shipped
 configuration in place.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 6. Fixed window, independent clients, and reset
 
@@ -396,7 +439,7 @@ assertion is a FAIL.
 **Cleanup** The `finally` block restores the original JSON and recreates the
 proxy without rebuilding.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 7. Simultaneous SSH and HTTP
 
@@ -437,7 +480,7 @@ session and run `docker compose stop proxy` from the second terminal. Expect
 the SSH connection to close and `docker compose ps --all proxy` to show the
 proxy exited with code 0. Restore with `Restart-LabProxy`.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 8. Upstream failure isolation
 
@@ -466,7 +509,7 @@ after restart. A failed healthy route or absent recovery is a FAIL.
 **Cleanup** The `finally` block starts Frontend 1 again. The last curl command
 allows the service time to resume listening.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## 9. Persistent logs and correlation
 
@@ -527,7 +570,7 @@ ID with status 200. Missing or uncorrelated evidence is a FAIL.
 evidence is collected, `docker compose down` removes the containers while
 leaving the host log.
 
-**Result** Pending.
+**Result** PASS in the corresponding automated final scenario; separate manual repetition is optional.
 
 ## Suggested project report outline
 

@@ -5,9 +5,12 @@ and a raw TCP relay for SSH in Go 1.24. The proxy uses the standard library and
 raw sockets. The frontend and backend demo services use Go's HTTP server.
 
 The [final verification runbook](docs/final-verification.md) contains the nine
-runtime scenarios, the provisional requirements checklist, and the report and
-video plans. The project owner reports that the Milestone 9 automated checklist
-and manual scenario 1 succeeded. The new PowerShell script awaits its first runtime run.
+official runtime scenarios, requirements traceability, and the report and video
+plans. The owner completed the final Windows and Go 1.24 Alpine checks and all
+nine automated runtime scenarios on the implementation archived at `dc975be`:
+**9 PASS, 0 FAIL, 0 NOT RUN (Overall PASS)**. The final run restored the original
+HTTP/TCP listener ports, the 100-request/60-second quota, and all seven services.
+Actual evidence is recorded in the runbook; the report includes correlated logs.
 
 ## Start the lab
 
