@@ -26,9 +26,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 
 	log.Printf("HTTP listening on %s", httpListener.Addr())
-	log.Printf("TCP/SSH listening on %s (close-only placeholder)", tcpListener.Addr())
+	log.Printf("TCP/SSH listening on %s", tcpListener.Addr())
 
-	return serveListeners(ctx, httpListener, tcpListener, handler.handle, handleTCP)
+	return serveListeners(ctx, httpListener, tcpListener, handler.handle, newTCPForwarder(cfg).handle)
 }
 
 func openListeners(listen func(string, string) (net.Listener, error), httpAddr, tcpAddr string) (net.Listener, net.Listener, error) {
@@ -45,7 +45,7 @@ func openListeners(listen func(string, string) (net.Listener, error), httpAddr, 
 	return httpListener, tcpListener, nil
 }
 
-func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) error {
+func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener, httpHandler, tcpHandler func(context.Context, net.Conn)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	received := &connections{active: make(map[net.Conn]struct{})}
@@ -53,7 +53,9 @@ func serveListeners(ctx context.Context, httpListener, tcpListener net.Listener,
 	go received.accept(httpListener, "HTTP", func(conn net.Conn) {
 		httpHandler(ctx, conn)
 	}, results)
-	go received.accept(tcpListener, "TCP/SSH", tcpHandler, results)
+	go received.accept(tcpListener, "TCP/SSH", func(conn net.Conn) {
+		tcpHandler(ctx, conn)
+	}, results)
 
 	var err error
 	remaining := 2

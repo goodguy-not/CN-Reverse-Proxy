@@ -4,7 +4,7 @@ Computer Networks Course Project - Phase 1
 
 A socket-based reverse proxy written in Go for a Docker Compose lab. Phase 1
 includes HTTP parsing, routing, request forwarding, response relay, Round Robin
-load balancing, and per-IP fixed-window rate limiting.
+load balancing, per-IP fixed-window rate limiting, and raw TCP forwarding for SSH.
 
 ## Status
 
@@ -23,8 +23,7 @@ load balancing, and per-IP fixed-window rate limiting.
 - The proxy loads and validates the JSON configuration before opening sockets.
 - The receiver opens separate TCP listeners, dispatches each connection to its
   handler, and shuts down on cancellation.
-- The HTTP and TCP/SSH listeners use separate handlers. The TCP/SSH handler
-  returns immediately, which closes that connection.
+- The HTTP and TCP/SSH listeners use separate handlers.
 
 ### Milestone 3
 
@@ -50,10 +49,14 @@ load balancing, and per-IP fixed-window rate limiting.
 - Round Robin rotates once per admitted request within the selected upstream group.
 - A shared fixed-window limiter returns `429` when a TCP peer IP exhausts its quota.
 
+### Milestone 7
+
+- The TCP listener relays bytes between the client and the configured SSH
+  destination, including TCP half-closes in either direction.
+
 ### Planned for later milestones
 
 - Request logging
-- TCP forwarding and SSH tunneling
 
 ## Services
 
@@ -74,9 +77,10 @@ The SSH server and demo HTTP services are reachable within the Docker network.
 flowchart LR
     host["Windows host"] -->|"127.0.0.1 ports 18080 and 12222"| proxy
     subgraph lab["Docker bridge network lab"]
-        client1["client1"] -->|"HTTP and TCP checks"| proxy["proxy:8080 and :2222<br/>HTTP: per-IP admission → routing → Round Robin<br/>alpha.test · beta.test"]
+        client1["client1"] -->|"HTTP and SSH via proxy"| proxy["proxy:8080 and :2222<br/>HTTP: per-IP admission → routing → Round Robin<br/>alpha.test · beta.test"]
         client2["client2"] -->|"HTTP and TCP checks"| proxy
         client2 -->|"Direct lab login"| ssh["ssh-server:22"]
+        proxy <-->|"TCP 2222 to SSH 22"| ssh
         proxy <-->|"alpha.test and balanced rotation"| frontend1["frontend1:3000"]
         proxy <-->|"beta.test and balanced rotation"| frontend2["frontend2:3000"]
         proxy <-->|"alpha.test /health and /echo"| backend["backend:3000"]
@@ -95,7 +99,7 @@ internal/httpmsg/      HTTP/1.1 parser, encoders, streaming framing, and unit te
 internal/router/       Host, method, and path matching for configured groups
 internal/loadbalancer/ Round Robin state per upstream group
 internal/ratelimit/    Shared per-IP fixed-window admission
-internal/proxy/        TCP receiver, HTTP forwarder, relay, and raw socket tests
+internal/proxy/        Listener lifecycle, HTTP and TCP relays, and raw socket tests
 config/proxy.json      Lab configuration
 docker/                Proxy, demo HTTP, client, and SSH server Dockerfiles
 docker-compose.yml     Seven-service topology
@@ -120,10 +124,10 @@ a listener port in the lab, update the corresponding container port mapping.
 | `load_balancing_policy` | Destination selection policy for all groups | Defaults to `round_robin`, the only accepted policy |
 | `rate_limit.max_requests` | Fixed-window request cap per client IP | Defaults to `100` |
 | `rate_limit.window_seconds` | Fixed-window length in seconds | Defaults to `60` |
-| `ssh_upstream` | Required SSH destination | `ssh-server:22` in the lab |
+| `ssh_upstream` | Required TCP/SSH forwarding destination | `ssh-server:22` in the lab |
 | `timeouts.header_read_seconds` | Downstream request-header read budget | Defaults to `5` |
 | `timeouts.body_read_seconds` | Downstream request-body read budget | Defaults to `30` |
-| `timeouts.upstream_connect_seconds` | Upstream DNS and TCP connection budget | Defaults to `3` |
+| `timeouts.upstream_connect_seconds` | Upstream DNS and TCP connection budget for HTTP and SSH | Defaults to `3` |
 | `timeouts.upstream_io_seconds` | Budget for each upstream I/O phase | Defaults to `30` |
 | `timeouts.downstream_write_seconds` | Downstream response write budget | Defaults to `30` |
 
@@ -207,6 +211,27 @@ listeners, waits for the accept loops to exit, then closes the active sockets
 so blocked handlers can return. Established upstream sockets also close on
 cancellation. The receiver waits for handlers before exiting. An unexpected
 accept error triggers the same cleanup and is returned to the entry point.
+
+## Raw TCP and SSH forwarding
+
+The TCP listener accepts a client socket and opens one upstream TCP connection
+using `ssh_upstream` from the validated JSON configuration. The lab uses
+`ssh-server:22`. The existing `timeouts.upstream_connect_seconds` applies
+while dialing. An established session stays open until both streams finish, a
+socket error occurs, or the proxy shuts down.
+
+Each session runs two independent `io.Copy` operations. On normal EOF, the
+proxy half-closes the destination's write side so the peer sees EOF in that
+direction. The reverse stream can still send data. A copy error or receiver
+cancellation closes both sockets to release blocked reads and writes. The
+handler waits for both copies to finish before returning. If dialing fails,
+the receiver closes the client socket silently.
+
+This path streams opaque bytes, including encrypted SSH traffic. Host keys,
+authentication, and encryption stay between the SSH client and server. The
+TCP listener operates independently of HTTP parsing, routing, header
+rewriting, Round Robin, rate limiting, and HTTP request deadlines. Separate
+sessions can run alongside each other and alongside HTTP requests.
 
 ## HTTP forwarding and response relay
 
@@ -387,13 +412,14 @@ field. The caller owns the connection and closes it after a final response
 or an encoding error. Bodyless responses never read the body reader.
 [RFC 9112 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-## Verify Milestone 6
+## Verify the lab
 
 Run from the repository root in PowerShell. Tests use in-memory streams and
 ephemeral loopback listeners. Initial Alpine image builds need access to the
 Alpine package repositories.
 
 ```powershell
+go build ./...
 go test ./...
 docker compose config
 docker compose up -d --build
@@ -486,6 +512,41 @@ docker compose start backend
 Expect `404`, `400`, `417`, and `502` in order. The last command restores the
 backend.
 
+### Verify SSH forwarding
+
+The lab username is `labuser` and the lab-only password is `reverse-proxy-lab`.
+Run the following in PowerShell. Enter the lab password at the SSH prompt.
+
+```powershell
+docker compose exec -T ssh-server hostname
+docker compose exec client1 ssh -o StrictHostKeyChecking=accept-new -p 2222 labuser@proxy hostname
+```
+
+The two commands should print the same hostname.
+
+Open an interactive session from PowerShell.
+
+```powershell
+docker compose exec client1 ssh -o StrictHostKeyChecking=accept-new -p 2222 labuser@proxy
+```
+
+Inside the SSH session, run the following. Expect the server hostname and
+`labuser`.
+
+```sh
+hostname
+whoami
+```
+
+Keep the SSH session open and run this command in another PowerShell terminal.
+
+```powershell
+docker compose exec -T client2 curl -i http://beta.test:8080/
+```
+
+Expect `200 OK` and the Frontend 2 page. Run `whoami` again in the existing SSH
+session to confirm it stayed connected. Run `exit` there when finished.
+
 ### Verify the TCP listener and shutdown
 
 ```powershell
@@ -498,16 +559,7 @@ docker compose start proxy
 ```
 
 The frontend health checks should print `ok`, the TCP probe should connect,
-and the stopped proxy should show exit code 0 after receiving SIGTERM.
-
-For direct SSH, the lab username is `labuser` and the lab-only password is
-`reverse-proxy-lab`. Accept the host key on the first direct connection. The
-first command should print `labuser`. Port `2222` closes the connection while
-TCP forwarding is pending.
-
-```powershell
-docker compose exec client2 ssh labuser@ssh-server id -un
-docker compose exec client2 ssh -o ConnectTimeout=5 -p 2222 labuser@proxy
-```
+and the stopped proxy should show exit code 0 after receiving SIGTERM. If you
+leave a proxied SSH session open during the stop, that session should close.
 
 Stop and remove the lab containers with `docker compose down`.

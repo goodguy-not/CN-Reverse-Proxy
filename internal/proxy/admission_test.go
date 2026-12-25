@@ -19,7 +19,7 @@ func TestReceiverBalancesRequestsAndSharesGroupAcrossRoutes(t *testing.T) {
 	first := startLabelUpstream(t, "Frontend 1", new(atomic.Int32))
 	second := startLabelUpstream(t, "Frontend 2", new(atomic.Int32))
 	handler := mustHTTPHandler(t, balancedTestConfig(first, second), nil)
-	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, handler.handle, ignoreTestConnection)
 
 	for _, want := range []string{"Frontend 1", "Frontend 2", "Frontend 1", "Frontend 2"} {
 		requireRoutedBody(t, addr, balancedGET, want)
@@ -37,13 +37,19 @@ func TestReceiverQuotaRejectsBeforeDialOrRotationAndResets(t *testing.T) {
 	second := startLabelUpstream(t, "Frontend 2", &secondCalls)
 	cfg := balancedTestConfig(first, second)
 	cfg.RateLimit.MaxRequests = 3
+	cfg.SSHUpstream = startRawUpstream(t, echoTestTCP)
 
 	base := time.Unix(1000, 0)
 	var offset atomic.Int64
 	handler := mustHTTPHandler(t, cfg, func() time.Time {
 		return base.Add(time.Duration(offset.Load()))
 	})
-	addr, tcpAddr, _ := startTestReceiver(t, handler.handle, handleTCP)
+	addr, tcpAddr, _ := startTestReceiver(t, handler.handle, newTCPForwarder(cfg).handle)
+
+	tcpBefore := dialTestReceiver(t, tcpAddr)
+	requireTCPEcho(t, tcpBefore, []byte("TCP before HTTP quota"))
+	closeTestTCPWrite(t, tcpBefore)
+	requireProxyBody(t, tcpBefore, nil)
 
 	for _, want := range []string{"Frontend 1", "Frontend 2", "Frontend 1"} {
 		requireRoutedBody(t, addr, balancedGET, want)
@@ -60,6 +66,8 @@ func TestReceiverQuotaRejectsBeforeDialOrRotationAndResets(t *testing.T) {
 	}
 
 	tcp := dialTestReceiver(t, tcpAddr)
+	requireTCPEcho(t, tcp, []byte("TCP after HTTP quota"))
+	closeTestTCPWrite(t, tcp)
 	requireProxyBody(t, tcp, nil)
 
 	offset.Store(int64(time.Minute))
@@ -77,7 +85,7 @@ func TestReceiverQuotaUsesTheTCPPeerAndSharesAcrossRoutes(t *testing.T) {
 	cfg.RateLimit.MaxRequests = 1
 	cfg.Routes = append(cfg.Routes, config.Route{Host: "alpha.test", PathPrefix: "/health", Upstream: "test"})
 	handler := mustHTTPHandler(t, cfg, func() time.Time { return time.Unix(1000, 0) })
-	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, handler.handle, ignoreTestConnection)
 
 	requireRoutedBody(t, addr, routedGET, "ok")
 	health := "GET /health HTTP/1.1\r\nHost: alpha.test\r\n"
@@ -100,7 +108,7 @@ func TestReceiverQuotaCountsRoutingMissesButNotRejectedHeaders(t *testing.T) {
 	cfg := testHTTPConfig(upstream)
 	cfg.RateLimit.MaxRequests = 2
 	handler := mustHTTPHandler(t, cfg, func() time.Time { return time.Unix(1000, 0) })
-	addr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, handler.handle, ignoreTestConnection)
 
 	for _, tt := range []struct{ wire, want string }{
 		{"GET / HTTP/1.1\r\n\r\n", "400 Bad Request"},
@@ -190,6 +198,6 @@ func dialOtherLoopbackPeer(t *testing.T, addr string, handler *httpHandler) net.
 		t.Skipf("no second loopback address: IPv4 %v; IPv6 %v", err, ipv6Err)
 	}
 	probe.Close()
-	ipv6Addr, _, _ := startTestReceiverOn(t, "[::1]:0", handler.handle, handleTCP)
+	ipv6Addr, _, _ := startTestReceiverOn(t, "[::1]:0", handler.handle, ignoreTestConnection)
 	return dialTestReceiver(t, ipv6Addr)
 }

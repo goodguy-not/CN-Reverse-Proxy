@@ -138,8 +138,3 @@ func clientErrorStatus(err error) string {
 		return ""
 	}
 }
-
-func handleTCP(_ net.Conn) {
-	// The receiver closes the connection when this handler returns.
-	// SSH forwarding will be added in a later milestone.
-}

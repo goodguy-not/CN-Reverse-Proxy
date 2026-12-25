@@ -49,7 +49,7 @@ func TestForwardGETRewritesBothHeaderSetsAndSelectsFirstDestination(t *testing.T
 	second := startRawUpstream(t, func(net.Conn) error {
 		return errors.New("backup destination was dialed")
 	})
-	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, first, second).handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, first, second).handle, ignoreTestConnection)
 	client := sendProxyRequest(t, addr, []byte("GET /inspect?x=%2F HTTP/1.1\r\nHost: ALPHA.TEST:8080\r\n"+
 		"Connection: X-Test\r\nX-Test: request\r\nX-End-To-End: request\r\n"+
 		"Forwarded: for=192.0.2.1\r\nX-Forwarded-For: 192.0.2.1\r\n"+
@@ -108,7 +108,7 @@ func TestForwardBinaryPOST(t *testing.T) {
 				}
 				return err
 			})
-			addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+			addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, ignoreTestConnection)
 			wire := append([]byte("POST /echo HTTP/1.1\r\nHost: alpha.test\r\n"+tt.bodyStart), payload...)
 			wire = append(wire, tt.bodyEnd...)
 			response := readProxyResponse(t, sendProxyRequest(t, addr, wire), "POST", 200)
@@ -143,7 +143,7 @@ func TestForwardStreamsRequestBeforeUploadCompletes(t *testing.T) {
 		return err
 	})
 
-	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, ignoreTestConnection)
 	client := sendProxyRequest(t, addr, []byte("POST /echo HTTP/1.1\r\nHost: alpha.test\r\nContent-Length: 5\r\n\r\nab"))
 	select {
 	case <-prefixReceived:
@@ -199,7 +199,7 @@ func TestForwardResponseFramingAndInformationalResponses(t *testing.T) {
 				_, err = io.WriteString(conn, tt.response)
 				return err
 			})
-			addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+			addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, ignoreTestConnection)
 			client := sendProxyRequest(t, addr, []byte(tt.method+" / HTTP/1.1\r\nHost: alpha.test\r\n\r\n"))
 			r := bufio.NewReader(client)
 			response, err := httpmsg.ReadResponse(r, tt.method)
@@ -239,7 +239,7 @@ func TestForwardConcurrentClients(t *testing.T) {
 			return errors.New("concurrent upstream handler was not released")
 		}
 	})
-	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+	addr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, ignoreTestConnection)
 	connections := make([]net.Conn, 0, clients)
 	for range clients {
 		connections = append(connections, sendProxyRequest(t, addr, []byte(routedGET)))

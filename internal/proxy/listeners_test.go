@@ -73,7 +73,7 @@ func TestReceiverDispatchesToEachHandler(t *testing.T) {
 	reply := func(message string) connectionHandler {
 		return func(conn net.Conn) { _, _ = io.WriteString(conn, message) }
 	}
-	httpAddr, tcpAddr, _ := startTestReceiver(t, withoutContext(reply("HTTP")), reply("TCP"))
+	httpAddr, tcpAddr, _ := startTestReceiver(t, withoutContext(reply("HTTP")), withoutContext(reply("TCP")))
 
 	for _, endpoint := range []struct {
 		addr string
@@ -91,14 +91,14 @@ func TestReceiverDispatchesToEachHandler(t *testing.T) {
 }
 
 func TestReceiverHandlesClientsConcurrently(t *testing.T) {
-	_, tcpAddr, _ := startTestReceiver(t, withoutContext(handleTCP), holdConnection)
+	_, tcpAddr, _ := startTestReceiver(t, ignoreTestConnection, withoutContext(holdConnection))
 	first := dialTestReceiver(t, tcpAddr)
 	expectReady(t, first)
 	second := dialTestReceiver(t, tcpAddr)
 	expectReady(t, second)
 }
 
-func TestReceiverForwardingAndTCPPlaceholder(t *testing.T) {
+func TestReceiverForwardsHTTPWhileTCPIsActive(t *testing.T) {
 	upstream := startRawUpstream(t, func(conn net.Conn) error {
 		if _, err := readUpstreamRequest(conn); err != nil {
 			return err
@@ -106,25 +106,24 @@ func TestReceiverForwardingAndTCPPlaceholder(t *testing.T) {
 		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
 		return err
 	})
-	httpAddr, tcpAddr, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+	cfg := testHTTPConfig(upstream)
+	cfg.SSHUpstream = startRawUpstream(t, echoTestTCP)
+	httpAddr, tcpAddr, _ := startTestReceiver(t, mustHTTPHandler(t, cfg, nil).handle, newTCPForwarder(cfg).handle)
 
-	conn := dialTestReceiver(t, httpAddr)
-	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: alpha.test\r\n\r\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := readProxyResponse(t, conn, "GET", 200)
+	tcp := dialTestReceiver(t, tcpAddr)
+	requireTCPEcho(t, tcp, []byte("before HTTP"))
+
+	client := sendProxyRequest(t, httpAddr, []byte(routedGET))
+	response := readProxyResponse(t, client, "GET", 200)
 	requireProxyBody(t, response.Body, []byte("hello"))
 
-	tcpConn := dialTestReceiver(t, tcpAddr)
-	data, err := io.ReadAll(tcpConn)
-	if err != nil || len(data) != 0 {
-		t.Errorf("TCP placeholder returned %q, %v; want a closed connection with no response", data, err)
-	}
+	requireTCPEcho(t, tcp, []byte("after HTTP"))
+	closeTestTCPWrite(t, tcp)
+	requireProxyBody(t, tcp, nil)
 }
 
 func TestReceiverCancellationClosesListenersAndClients(t *testing.T) {
-	httpAddr, tcpAddr, stop := startTestReceiver(t, withoutContext(holdConnection), holdConnection)
+	httpAddr, tcpAddr, stop := startTestReceiver(t, withoutContext(holdConnection), withoutContext(holdConnection))
 	httpClient := dialTestReceiver(t, httpAddr)
 	tcpClient := dialTestReceiver(t, tcpAddr)
 	expectReady(t, httpClient)
@@ -150,12 +149,14 @@ func withoutContext(handler connectionHandler) func(context.Context, net.Conn) {
 	return func(_ context.Context, conn net.Conn) { handler(conn) }
 }
 
-func startTestReceiver(t *testing.T, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) (httpAddr, tcpAddr string, stop func()) {
+func ignoreTestConnection(context.Context, net.Conn) {}
+
+func startTestReceiver(t *testing.T, httpHandler, tcpHandler func(context.Context, net.Conn)) (httpAddr, tcpAddr string, stop func()) {
 	t.Helper()
 	return startTestReceiverOn(t, "127.0.0.1:0", httpHandler, tcpHandler)
 }
 
-func startTestReceiverOn(t *testing.T, httpBind string, httpHandler func(context.Context, net.Conn), tcpHandler connectionHandler) (httpAddr, tcpAddr string, stop func()) {
+func startTestReceiverOn(t *testing.T, httpBind string, httpHandler, tcpHandler func(context.Context, net.Conn)) (httpAddr, tcpAddr string, stop func()) {
 	t.Helper()
 	httpListener, tcpListener, err := openListeners(net.Listen, httpBind, "127.0.0.1:0")
 	if err != nil {

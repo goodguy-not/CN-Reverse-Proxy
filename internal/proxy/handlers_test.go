@@ -25,7 +25,7 @@ func TestReceiverHTTPStatus(t *testing.T) {
 		_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 		return err
 	})
-	httpAddr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, handleTCP)
+	httpAddr, _, _ := startTestReceiver(t, testHTTPHandler(t, upstream).handle, ignoreTestConnection)
 
 	const get = "GET / HTTP/1.1\r\n"
 	const post = "POST /echo HTTP/1.1\r\nHost: alpha.test\r\n"
@@ -75,7 +75,7 @@ func TestReceiverHTTPStatus(t *testing.T) {
 func TestReceiverHTTPReadTimeout(t *testing.T) {
 	handler := testHTTPHandler(t)
 	handler.headerReadTimeout = 100 * time.Millisecond
-	httpAddr, _, _ := startTestReceiver(t, handler.handle, handleTCP)
+	httpAddr, _, _ := startTestReceiver(t, handler.handle, ignoreTestConnection)
 
 	conn := dialTestReceiver(t, httpAddr)
 	requireHTTPStatus(t, conn, "408 Request Timeout")
