@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"cn-reverse-proxy/internal/config"
 	"cn-reverse-proxy/internal/proxy"
@@ -17,7 +21,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if err := proxy.Run(cfg.HTTPListenAddr, cfg.TCPListenAddr); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := proxy.Run(ctx, cfg); err != nil {
 		log.Fatal(err)
 	}
 }

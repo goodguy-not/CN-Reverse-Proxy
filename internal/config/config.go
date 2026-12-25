@@ -3,27 +3,67 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 )
 
 type Config struct {
-	HTTPListenAddr string `json:"http_listen_addr"`
-	TCPListenAddr  string `json:"tcp_listen_addr"`
+	HTTPListenAddr      string              `json:"http_listen_addr"`
+	TCPListenAddr       string              `json:"tcp_listen_addr"`
+	UpstreamGroups      map[string][]string `json:"upstream_groups"`
+	Routes              []Route             `json:"routes"`
+	LoadBalancingPolicy string              `json:"load_balancing_policy"`
+	RateLimit           RateLimit           `json:"rate_limit"`
+	SSHUpstream         string              `json:"ssh_upstream"`
+	Timeouts            Timeouts            `json:"timeouts"`
+}
+
+type Route struct {
+	Host       string   `json:"host"`
+	PathPrefix string   `json:"path_prefix"`
+	Methods    []string `json:"methods"`
+	Upstream   string   `json:"upstream"`
+}
+
+type RateLimit struct {
+	MaxRequests   int   `json:"max_requests"`
+	WindowSeconds int64 `json:"window_seconds"`
+}
+
+type Timeouts struct {
+	HeaderReadSeconds      int64 `json:"header_read_seconds"`
+	UpstreamConnectSeconds int64 `json:"upstream_connect_seconds"`
 }
 
 func Load(path string) (Config, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("read proxy config: %w", err)
+		return Config{}, fmt.Errorf("open proxy config: %w", err)
 	}
+	defer file.Close()
 
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	cfg := &Config{
+		HTTPListenAddr:      ":8080",
+		TCPListenAddr:       ":2222",
+		LoadBalancingPolicy: "round_robin",
+		RateLimit:           RateLimit{MaxRequests: 100, WindowSeconds: 60},
+		Timeouts:            Timeouts{HeaderReadSeconds: 5, UpstreamConnectSeconds: 3},
+	}
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode proxy config %q: %w", path, err)
 	}
-	if cfg.HTTPListenAddr == "" || cfg.TCPListenAddr == "" {
-		return Config{}, fmt.Errorf("proxy config %q requires http_listen_addr and tcp_listen_addr", path)
+	if cfg == nil {
+		return Config{}, fmt.Errorf("proxy config %q must be a JSON object", path)
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return Config{}, fmt.Errorf("proxy config %q contains trailing data after the JSON object", path)
 	}
 
-	return cfg, nil
+	if err := cfg.validate(); err != nil {
+		return Config{}, fmt.Errorf("validate proxy config %q: %w", path, err)
+	}
+	return *cfg, nil
 }

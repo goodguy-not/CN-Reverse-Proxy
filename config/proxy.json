@@ -1,4 +1,62 @@
 {
   "http_listen_addr": ":8080",
-  "tcp_listen_addr": ":2222"
+  "tcp_listen_addr": ":2222",
+  "upstream_groups": {
+    "frontend1": [
+      "frontend1:3000"
+    ],
+    "frontend2": [
+      "frontend2:3000"
+    ],
+    "backend": [
+      "backend:3000"
+    ],
+    "balanced": [
+      "frontend1:3000",
+      "frontend2:3000"
+    ]
+  },
+  "routes": [
+    {
+      "host": "alpha.test",
+      "path_prefix": "/",
+      "upstream": "frontend1"
+    },
+    {
+      "host": "beta.test",
+      "path_prefix": "/",
+      "upstream": "frontend2"
+    },
+    {
+      "host": "alpha.test",
+      "path_prefix": "/health",
+      "methods": [
+        "GET"
+      ],
+      "upstream": "backend"
+    },
+    {
+      "host": "alpha.test",
+      "path_prefix": "/echo",
+      "methods": [
+        "POST"
+      ],
+      "upstream": "backend"
+    },
+    {
+      "host": "alpha.test",
+      "path_prefix": "/balanced",
+      "upstream": "balanced"
+    }
+  ],
+  "load_balancing_policy": "round_robin",
+  "rate_limit": {
+    "max_requests": 100,
+    "window_seconds": 60
+  },
+  "ssh_upstream": "ssh-server:22",
+  "timeouts": {
+    "header_read_seconds": 5,
+    "upstream_connect_seconds": 3
+  }
 }
